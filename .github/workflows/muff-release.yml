@@ -55,10 +55,10 @@ on:
         type: boolean
         default: true
   push:
+    # Don't add a `paths` filter for `pyproject.toml` here. GitHub only checks the first 3,000 changed
+    # files, and merging a Ruff release can change more than that, so the release would silently not
+    # start. `plan` skips the release if the version has already been released.
     branches: [main]
-    # The version is in `pyproject.toml`. `plan` skips the release if the version did not change.
-    paths:
-      - pyproject.toml
   pull_request:
     paths:
       - .github/workflows/muff-release.yml
@@ -112,8 +112,8 @@ jobs:
           set -euo pipefail
 
           # - `release`: a manual run with "dry-run" unchecked. Any problem stops the run.
-          # - `auto`: a push to `main` that changed `pyproject.toml`. Releases the version if it has
-          #   not been released yet, and otherwise does nothing (the push changed something else).
+          # - `auto`: a push to `main`. Releases the version if it has not been released yet, and
+          #   otherwise does nothing (the push changed something else).
           # - `check`: a dry run or a pull request. Problems are only reported as warnings.
           case "${GITHUB_EVENT_NAME}:${DRY_RUN}" in
             workflow_dispatch:false) mode="release" ;;

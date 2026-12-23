@@ -215,5 +215,10 @@ draft=()
 if [[ "${needs_attention}" == "true" ]]; then
   draft=(--draft)
 fi
-gh pr create --repo "${muff_repo}" --base main --head "${branch}" \
-  --title "${title}" --body-file "${body_file}" ${draft[@]+"${draft[@]}"}
+if ! gh pr create --repo "${muff_repo}" --base main --head "${branch}" \
+  --title "${title}" --body-file "${body_file}" ${draft[@]+"${draft[@]}"}; then
+  # Later runs skip this Ruff release if the branch exists, so delete it to let the next run retry.
+  echo "::error::Could not open a pull request for ${branch}."
+  git push --quiet origin --delete "${branch}"
+  exit 1
+fi
