@@ -2195,7 +2195,7 @@ class created with that metaclass. The attribute is therefore available through 
 classes:
 
 ```py
-from typing import TypeVar
+from typing import NewType, TypeVar
 
 class StoringMeta(type):
     generated: int
@@ -2210,6 +2210,9 @@ class GeneratedClass(metaclass=StoringMeta):
 
 reveal_type(GeneratedClass().generated)  # revealed: int
 
+Wrapped = NewType("Wrapped", GeneratedClass)
+reveal_type(Wrapped(GeneratedClass()).generated)  # revealed: int
+
 TGenerated = TypeVar("TGenerated", bound=GeneratedClass)
 
 def read_generated(value: TGenerated) -> None:
@@ -2219,7 +2222,7 @@ def read_generated(value: TGenerated) -> None:
 This also lets a generic metaclass method rely on a protocol describing the classes it accepts:
 
 ```py
-from typing import Iterator, Protocol, TypeVar
+from typing import Iterator, Protocol
 
 class EnumProtocol(Protocol):
     _member_map_: dict[str, int]
@@ -2738,6 +2741,46 @@ class InstalledBase:
 class OptionallyInstalled(InstalledBase, metaclass=InstallingMeta): ...
 
 reveal_type(OptionallyInstalled().installed)  # revealed: int | str
+```
+
+## Sharing a metaclass across unrelated classes
+
+A descriptor supplied by a metaclass binds to each instance separately. An explicit binding in one
+class also leaves the metaclass's declaration available to the other classes.
+
+```py
+from typing import ClassVar, Literal, TypeVar
+
+T = TypeVar("T")
+
+class Identity:
+    def __get__(self, instance: T, owner: type[T]) -> T:
+        return instance
+
+    def __set__(self, instance: object, value: int) -> None:
+        pass
+
+class BaseMeta(type):
+    field: Identity
+    tag: int
+
+class Meta(BaseMeta): ...
+class Left(metaclass=Meta): ...
+class Right(metaclass=Meta): ...
+
+class Explicit(metaclass=Meta):
+    tag: ClassVar[Literal[1]] = 1
+
+left = Left()
+right = Right()
+reveal_type(left.field)  # revealed: Left
+reveal_type(right.field)  # revealed: Right
+reveal_type(left.tag)  # revealed: int
+reveal_type(Explicit().tag)  # revealed: Literal[1]
+reveal_type(right.tag)  # revealed: int
+reveal_type(Left.field)  # revealed: Meta
+left.field = 1  # ok
+right.field = "wrong"  # error: [invalid-assignment]
 ```
 
 ## Precedence between class and metaclass attributes
@@ -4654,7 +4697,6 @@ info: Method defined here
 5 |     def __setattr__(self, name: Literal["day", "month", "year"], value: int) -> None:
   |         ^^^^^^^^^^^                                              ---------- Parameter declared here
 
-
 error[invalid-assignment]: Cannot assign object of type `Literal["UTC"]` to attribute `tz` on type `Date`
   --> src/mdtest_snippet.py:16:1
    |
@@ -4667,7 +4709,6 @@ info: Method defined here
   |
 5 |     def __setattr__(self, name: Literal["day", "month", "year"], value: int) -> None:
   |         ^^^^^^^^^^^       ------------------------------------- Parameter declared here
-
 
 error[invalid-assignment]: Cannot assign object of type `Literal["UTC"]` to attribute `tz` on type `Date`
   --> src/mdtest_snippet.py:16:11
@@ -5815,8 +5856,8 @@ class F:
 reveal_type(F().x)  # revealed: tuple[Divergent, ...]
 ```
 
-A homogeneous tuple of `Divergent` has gradual length, so it is assignable to a fixed-length tuple.
-This allows a recursively inferred instance attribute to retain an empty tuple as its class default:
+A homogeneous tuple of `Divergent` has gradual length and can materialize to a nonempty tuple. The
+inferred union therefore keeps the empty tuple from the class default.
 
 ```py
 class G:
@@ -5825,7 +5866,7 @@ class G:
     def f(self):
         self.x = tuple(self.x)
 
-reveal_type(G().x)  # revealed: tuple[Divergent, ...]
+reveal_type(G().x)  # revealed: tuple[()] | tuple[Divergent, ...]
 ```
 
 ## Attributes of standard library modules that aren't yet defined

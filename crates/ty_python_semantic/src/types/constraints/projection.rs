@@ -4,8 +4,8 @@ use rustc_hash::FxHashSet;
 
 use super::{
     CandidateSearch, CandidateSolutions, CandidateTypeVarSolution, ConstraintSet,
-    ConstructionBudget, PathBoundSolution, ReportDiagnostics, SolutionLimits, Solutions,
-    TypeVarSolution, UnspecializedTypeVarPolicy,
+    ConstructionBudget, PathBoundSolution, ReportDiagnostics, SolutionCache, SolutionContext,
+    Solutions, TypeVarSolution, UnspecializedTypeVarPolicy,
 };
 use crate::types::typevar::TypeVarSet;
 use crate::types::{Type, TypeVarVariance};
@@ -131,6 +131,7 @@ impl<'db> CandidateSolutions<'db> {
     pub(super) fn solve_with_budget(
         &self,
         db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         budget: SolutionBudget,
         choose: impl FnMut(
             TypeVarVariance,
@@ -138,7 +139,7 @@ impl<'db> CandidateSolutions<'db> {
         ) -> Result<PathBoundSolution<'db>, ProjectionError>,
     ) -> Result<Solutions<'db>, ProjectionError> {
         let mut type_budget = ProjectionTypeBudget::new(budget.type_terms);
-        self.try_solve_with(choose, |solution| {
+        self.try_solve_with(db, env, choose, |solution| {
             for violation in solution.violations() {
                 for evidence in violation.evidence_types() {
                     type_budget.charge_type(db, *evidence)?;
@@ -172,15 +173,19 @@ impl<'db> ConstraintSet<'db, '_> {
         construction: &ConstructionBudget,
     ) -> Result<Solutions<'db>, ProjectionError> {
         let build = self.diagram()?.builder.with_budget(construction);
+        let cache = SolutionCache::default();
         self.try_solutions_with(
             db,
             env,
             inferable,
             SolutionBudget::default(),
             construction,
+            &cache,
             ReportDiagnostics::Yes,
             |_variance, path_bound| {
-                CandidateSolutions::try_solve_with_preference(db, env, build, path_bound, true)
+                CandidateSolutions::try_solve_with_preference(
+                    db, env, build, path_bound, true, &cache,
+                )
             },
         )
     }
@@ -216,6 +221,7 @@ impl<'db> ConstraintSet<'db, '_> {
             inferable,
             budget,
             &ConstructionBudget::Unlimited,
+            &SolutionCache::default(),
             report_diagnostics,
             |variance, bounds| Ok(choose(variance, bounds)),
         )
@@ -229,6 +235,7 @@ impl<'db> ConstraintSet<'db, '_> {
         inferable: TypeVarSet<'db>,
         budget: SolutionBudget,
         construction: &ConstructionBudget,
+        cache: &SolutionCache<'db>,
         report_diagnostics: ReportDiagnostics,
         choose: impl FnMut(
             TypeVarVariance,
@@ -242,13 +249,13 @@ impl<'db> ConstraintSet<'db, '_> {
                 env,
                 self,
                 inferable,
-                SolutionLimits::bounded(budget, construction),
+                SolutionContext::bounded(budget, construction, cache),
                 UnspecializedTypeVarPolicy::Ignore,
                 CandidateSearch::All(report_diagnostics),
             )
         };
         if diagram.node.is_terminal() {
-            return collect()?.solve_with_budget(db, budget, choose);
+            return collect()?.solve_with_budget(db, env, budget, choose);
         }
 
         // For a single argument, preliminary inference, the call-wide solve and
@@ -267,7 +274,7 @@ impl<'db> ConstraintSet<'db, '_> {
             Some(previous) if previous.0 == key => previous,
             _ => Box::new((key, collect()?)),
         };
-        let result = projection.1.solve_with_budget(db, budget, choose);
+        let result = projection.1.solve_with_budget(db, env, budget, choose);
         diagram.builder.storage.borrow_mut().last_projection = Some(projection);
         result
     }
@@ -306,13 +313,19 @@ impl<'db> ConstraintSet<'db, '_> {
             env,
             self,
             inferable,
-            SolutionLimits::bounded(budget, &ConstructionBudget::Unlimited),
+            SolutionContext::bounded(
+                budget,
+                &ConstructionBudget::Unlimited,
+                &SolutionCache::default(),
+            ),
             UnspecializedTypeVarPolicy::Ignore,
             // The fold consumes only valid solutions and never exposes violations.
             CandidateSearch::All(ReportDiagnostics::No),
         )?;
 
         path_bounds.try_fold_with(
+            db,
+            env,
             choose,
             initial,
             &mut ProjectionTypeBudget::new(budget.type_terms),
@@ -324,6 +337,8 @@ impl<'db> ConstraintSet<'db, '_> {
 impl<'db> CandidateSolutions<'db> {
     fn try_fold_with<T>(
         &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
         mut choose: impl FnMut(
             TypeVarVariance,
             &CandidateTypeVarSolution<'db>,
@@ -345,7 +360,7 @@ impl<'db> CandidateSolutions<'db> {
         let mut retained = false;
         for candidate in candidates {
             let Some((solution, incomplete)) =
-                Self::solve_path_with(candidate, &mut |variance, bounds| {
+                Self::solve_path_with(db, env, candidate, &mut |variance, bounds| {
                     Ok(choose(variance, bounds))
                 })?
             else {

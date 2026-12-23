@@ -7,11 +7,12 @@ use crate::{
         Binding, Bindings, CallableBinding, CallableType, ClassBase, ClassLiteral, ClassType,
         DynamicType, IntersectionBuilder, KnownClass, KnownInstanceType, ParamSpecAttrKind,
         SpecialFormType, SubclassOfInner, SubclassOfType, Type, TypeContext,
-        TypeVarBoundOrConstraints, TypeVarKind, UnionBuilder, UnionType, UnionTypeInstance,
+        TypeVarBoundOrConstraints, UnionBuilder, UnionType, UnionTypeInstance,
         callable::CallableTypeKind,
         constraints::ConstraintSetBuilder,
         context::InferContext,
         cyclic::ActiveRecursionDetector,
+        dedicated,
         diagnostic::{
             ABSTRACT_AND_FINAL_METHOD, ASSERT_TYPE_UNSPELLABLE_SUBTYPE, DISJOINT_CAST,
             FINAL_ON_NON_METHOD, INVALID_ARGUMENT_TYPE, INVALID_PARAMETER_DEFAULT,
@@ -28,9 +29,9 @@ use crate::{
             report_unsound_return,
         },
         function::{
-            FunctionBodyKind, FunctionDecorators, FunctionLiteral, FunctionType, KnownFunction,
-            OverloadLiteral, function_body_kind, is_implicit_classmethod, report_revealed_type,
-            same_module_uncached_raw_signature,
+            FunctionBodyKind, FunctionDecorators, FunctionExecutionKind, FunctionLiteral,
+            FunctionType, KnownFunction, OverloadLiteral, function_body_kind,
+            is_implicit_classmethod, report_revealed_type, same_module_uncached_raw_signature,
         },
         generics::{enclosing_generic_contexts, typing_self},
         infer::{
@@ -47,7 +48,7 @@ use crate::{
         list_members::all_members,
         relation::TypeRelation,
         signatures::{ReturnCallableTypeVarScope, function_signature_expression_type},
-        tuple::{TupleSpec, TupleSpecBuilder, TupleType},
+        tuple::{TupleSpec, TupleType},
         typed_dict::unpacked_typed_dict_from_kwargs_annotation,
         typevar::TypeVarSet,
         visitor::non_any_dynamic_content,
@@ -60,7 +61,7 @@ use ruff_db::{
 };
 use ruff_diagnostics::{Edit, Fix};
 use ruff_python_edits::unwrapped_call_argument;
-use ty_module_resolver::{ImportingFile, ModuleName, resolve_module};
+use ty_module_resolver::{ModuleName, resolve_module};
 use ty_python_core::{
     Truthiness,
     definition::{Definition, DefinitionKind},
@@ -199,6 +200,16 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         self.infer_scope_body(&function.body);
 
         if let Some(returns) = function.returns.as_deref() {
+            // An implicit return already satisfies a literal None annotation, regardless
+            // of whether control flow reaches the end of the function.
+            let accepts_implicit_return = returns.is_none_literal_expr();
+            if accepts_implicit_return
+                && self.return_types_and_ranges.is_empty()
+                && !scope.is_generator_function(self.index)
+            {
+                return;
+            }
+
             let has_empty_body = self.return_types_and_ranges.is_empty()
                 && function_body_kind(db, env, function, |expr| self.expression_type(expr))
                     == FunctionBodyKind::Stub;
@@ -317,8 +328,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                         }
                     }
 
-                    if is_end_of_scope_reachable(db, self.scope())
-                        && !Type::none(db, env).is_assignable_to(db, env, expected_return_ty)
+                    // We already know the generator's return type. If it accepts None,
+                    // there's no need to analyze control flow to check for an implicit return.
+                    if !Type::none(db, env).is_assignable_to(db, env, expected_return_ty)
+                        && is_end_of_scope_reachable(db, self.scope())
                     {
                         let no_return = self.return_types_and_ranges.is_empty();
                         report_implicit_return_type(
@@ -374,7 +387,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
             }
 
-            if is_end_of_scope_reachable(db, self.scope())
+            if !accepts_implicit_return
+                && is_end_of_scope_reachable(db, self.scope())
                 && !Type::none(db, env).is_assignable_to(db, env, *public)
             {
                 let no_return = self.return_types_and_ranges.is_empty();
@@ -414,8 +428,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
 
         let decorator_inference =
-            (!decorator_list.is_empty()).then(|| function_known_decorators(self.db(), definition));
-        if let Some(decorator_inference) = decorator_inference.as_ref() {
+            (!decorator_list.is_empty()).then(|| function_known_decorators(db, definition));
+        if let Some(decorator_inference) = decorator_inference {
             self.context.extend(decorator_inference.context_result());
             self.expressions
                 .extend(decorator_inference.expression_types());
@@ -434,12 +448,19 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let mut dataclass_transformer_params = None;
         let mut final_decorator = None;
 
+        // For `@lambda _: lambda: f`, we need to normalize after applying the decorator
+        // to preserve the callable in `f`'s type `() -> Divergent`. If decorator inference
+        // heads the cycle, re-enter this definition on every iteration so Salsa runs
+        // its cycle recovery too. The first iteration also supplies a `Divergent`
+        // placeholder while the decorator expression types are still missing.
+        let initial_decorator_type = decorator_inference
+            .filter(|inference| inference.is_cycle_head)
+            .and_then(|_| infer_definition_types(db, definition).fallback_type());
+
         for decorator in decorator_list {
             let decorator_type = decorator_inference
-                .as_ref()
-                .and_then(|decorator_inference| {
-                    decorator_inference.expression_type(&decorator.expression)
-                })
+                .and_then(|inference| inference.expression_type(&decorator.expression))
+                .or(initial_decorator_type)
                 .unwrap_or_else(Type::unknown);
             let decorator_function_decorator =
                 FunctionDecorators::from_decorator_type(db, decorator_type);
@@ -529,19 +550,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             function_decorators |= FunctionDecorators::TYPE_CHECK_ONLY;
         }
 
-        let body_scope = self
-            .index
-            .scope_id(self.index.node_scope(NodeWithScopeRef::Function(function)));
+        let body_scope = self.index.node_scope(NodeWithScopeRef::Function(function));
+        let is_generator = body_scope.is_generator_function(self.index);
+        let kind = match (function.is_async, is_generator) {
+            (false, false) => FunctionExecutionKind::Regular,
+            (true, false) => FunctionExecutionKind::Coroutine,
+            (false, true) => FunctionExecutionKind::Generator,
+            (true, true) => FunctionExecutionKind::AsyncGenerator,
+        };
 
         let overload_literal = OverloadLiteral::new(
             db,
             &name.id,
             known_function,
-            body_scope,
+            self.index.scope_id(body_scope),
             function_decorators,
             None,
             dataclass_transformer_params,
             function.returns.is_some(),
+            kind,
         );
         let function_literal =
             FunctionLiteral::new(db, overload_literal, self.index, function, definition);
@@ -577,18 +604,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let param_name = type_param.name();
                 for enclosing in enclosing_generic_contexts(self.db(), self.index, current_scope) {
                     if let Some(other_typevar) = enclosing.binds_named_typevar(db, &param_name.id) {
-                        let kind = match type_param {
-                            ast::TypeParam::TypeVar(_) => TypeVarKind::Pep695TypeVar,
-                            ast::TypeParam::ParamSpec(_) => TypeVarKind::Pep695ParamSpec,
-                            ast::TypeParam::TypeVarTuple(_) => TypeVarKind::Pep695TypeVarTuple,
-                        };
                         report_shadowed_type_variable(
                             &self.context,
                             &param_name.id,
                             "function",
                             &function.name.id,
                             function.name.range(),
-                            kind,
+                            type_param.kind.into(),
                             other_typevar,
                         );
                     }
@@ -711,6 +733,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     .with_last_definition_metadata(db, function.literal(db).last_definition),
                 None,
             ));
+        } else if is_decorated_overload {
+            let has_unknown_signature = match inferred_ty {
+                Type::Union(union) => {
+                    // TODO: We might want to infer a union of two overload sets here instead of
+                    // treating the entire signature as unknown.
+                    let elements = union.elements(db);
+                    elements.iter().any(Type::is_unknown)
+                        && elements.iter().all(|ty| match ty {
+                            Type::FunctionLiteral(function) => {
+                                function.literal(db) == function_literal.without_overloads()
+                            }
+                            _ => ty.is_unknown(),
+                        })
+                }
+                _ => inferred_ty.is_unknown(),
+            };
+            if has_unknown_signature {
+                inferred_ty = Type::Callable(CallableType::unknown(db));
+            }
         }
 
         self.add_declaration_with_binding(
@@ -842,7 +883,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     pub(super) fn infer_function_type_params(&mut self, function: &ast::StmtFunctionDef) {
-        let binding_context = self.index.expect_single_definition(function);
+        let binding_context = self.index.expect_single_definition(self.db(), function);
         let previous_typevar_binding_context =
             self.typevar_binding_context.replace(binding_context);
         self.infer_function_signature_annotations(function, binding_context);
@@ -1091,9 +1132,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// `self.infer_expression` or store any expression types here, we just query for the types of
     /// the expressions from their respective scopes.
     ///
-    /// It is safe (non-cycle-causing) to query the annotation type via `file_expression_type`
-    /// here, because an outer scope can't depend on a definition from an inner scope, so we
-    /// shouldn't be in-process of inferring the outer scope here.
+    /// Read annotations and defaults from the queries that infer the function signature.
+    /// Asking for the whole enclosing scope here can pull unrelated definitions into
+    /// the dependency graph, even when only one method of an imported class is used.
     pub(super) fn infer_parameter_definition(
         &mut self,
         parameter_with_default: &'ast ast::ParameterWithDefault,
@@ -1109,9 +1150,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let db = self.db();
 
+        let function = LazyCell::new(|| {
+            self.current_function_definition()
+                .expect("parameter in a function body scope")
+        });
+        let function_definition =
+            LazyCell::new(|| self.index.expect_single_definition(db, *function));
+        let default_type = |expr: &ast::Expr| {
+            infer_function_default_types(db, *function_definition).expression_type(expr)
+        };
         let default_expr = default.as_ref();
         if let Some(annotation) = parameter.annotation.as_ref() {
-            let declared_ty = self.file_expression_type(annotation);
+            let declared_ty = if function.type_params.is_some() {
+                // PEP 695 annotations belong to the type parameter scope.
+                self.file_expression_type(annotation)
+            } else {
+                infer_deferred_types(db, *function_definition).expression_type(annotation)
+            };
 
             // P.args and P.kwargs are only valid as annotations on *args and **kwargs,
             // not on regular parameters.
@@ -1136,7 +1191,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             if let Some(default_expr) = default_expr {
                 let default_expr = default_expr.as_ref();
-                let default_ty = self.file_expression_type(default_expr);
+                let default_ty = default_type(default_expr);
 
                 // Avoid duplicate diagnostics: invalid TypedDict literals already emit specific errors.
                 let suppress_invalid_default =
@@ -1176,9 +1231,10 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         } else if let Some(definition) = definition {
             let ty = if let Some(default_expr) = default_expr {
-                let default_ty = self.file_expression_type(default_expr);
+                let default_ty = default_type(default_expr);
                 UnionType::from_two_elements(db, env, Type::unknown(), default_ty)
-            } else if let Some(ty) = self.special_first_method_parameter_type(parameter) {
+            } else if let Some(ty) = self.implicit_parameter_type(*function, parameter, definition)
+            {
                 ty
             } else {
                 Type::unknown()
@@ -1242,6 +1298,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         definition: Definition<'db>,
     ) {
         let db = self.db();
+        let env = self.program_environment();
 
         if let Some(annotation) = parameter.annotation() {
             let annotated_type =
@@ -1253,17 +1310,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 Type::TypeVar(typevar)
                     if has_unpacked_annotation && typevar.is_typevartuple(db) =>
                 {
-                    Type::tuple(TupleType::new(
-                        db,
-                        self.program_environment(),
-                        &TupleSpecBuilder::with_capacity(0)
-                            .concat_variadic_typevar(db, self.program_environment(), typevar)
-                            .build(),
-                    ))
+                    Type::tuple(TupleType::unpacked_typevartuple(db, env, typevar))
                 }
                 _ if has_unpacked_annotation => annotated_type,
                 Type::TypeVar(typevar) if typevar.is_paramspec(db) => annotated_type,
-                _ => Type::homogeneous_tuple(db, self.program_environment(), annotated_type),
+                _ => Type::homogeneous_tuple(db, env, annotated_type),
             };
 
             self.add_declaration_with_binding(
@@ -1272,25 +1323,34 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 &DeclaredAndInferredType::are_the_same_type(ty),
             );
         } else {
-            let inferred_ty =
-                Type::homogeneous_tuple(db, self.program_environment(), Type::unknown());
+            let inferred_ty = Type::homogeneous_tuple(db, env, Type::unknown());
             self.add_binding(parameter.into(), definition)
                 .insert(self, inferred_ty);
         }
     }
 
+    /// Infers the type of a required, unannotated parameter supplied implicitly at runtime.
+    fn implicit_parameter_type(
+        &self,
+        function: &ast::StmtFunctionDef,
+        parameter: &ast::Parameter,
+        definition: Definition<'db>,
+    ) -> Option<Type<'db>> {
+        self.special_first_method_parameter_type(function, parameter)
+            .or_else(|| dedicated::pytest::fixture_parameter_type(self.db(), function, definition))
+    }
+
     /// Special case for unannotated `cls` and `self` arguments to class methods and instance methods.
     fn special_first_method_parameter_type(
-        &mut self,
+        &self,
+        function: &ast::StmtFunctionDef,
         parameter: &ast::Parameter,
     ) -> Option<Type<'db>> {
         let env = self.program_environment();
         let db = self.db();
         let scope = self.scope().file_scope_id(db);
-        let function = self.index.scope(scope).node().as_function()?;
-        let function_node = function.node(self.module());
 
-        if function_node
+        if function
             .parameters
             .iter_non_variadic_params()
             .next()
@@ -1299,12 +1359,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return None;
         }
 
-        let class_definition = self.index.class_definition_of_method(scope)?;
-        let method_definition = self.index.expect_single_definition(function);
-        let receiver_kind =
-            MethodReceiverKind::from_function(db, method_definition, function_node)?;
+        let class_definition = self.index.class_definition_of_method(db, scope)?;
+        let method_definition = self.index.expect_single_definition(db, function);
+        let receiver_kind = MethodReceiverKind::from_function(db, method_definition, function)?;
         let class_literal = original_class_type(db, class_definition)?;
         let typing_self = typing_self(db, self.scope(), Some(method_definition), class_literal);
+
         match receiver_kind {
             MethodReceiverKind::Class => typing_self.map(|typing_self| {
                 SubclassOfType::from(db, env, SubclassOfInner::TypeVar(typing_self))
@@ -1759,7 +1819,7 @@ impl KnownFunction {
                                 call_expression,
                                 value,
                                 covering.parent(),
-                                builder.module().tokens(),
+                                builder.module().tokens(db),
                                 &source,
                             );
                             diagnostic.help("Remove the redundant `cast`");
@@ -2077,21 +2137,29 @@ impl KnownFunction {
                 }
             }
 
-            known @ (KnownFunction::DunderImport | KnownFunction::ImportModule) => {
-                let [Some(first), rest @ ..] = parameter_types else {
+            KnownFunction::DunderImport
+            | KnownFunction::ImportModule
+            | KnownFunction::PytestImportOrSkip => {
+                let name = if self == KnownFunction::PytestImportOrSkip {
+                    // The other arguments only affect whether pytest skips the test.
+                    overload
+                        .parameter_type_by_name(db, "modname", false)
+                        .ok()
+                        .flatten()
+                } else if let [name, rest @ ..] = parameter_types
+                    && rest.iter().all(Option::is_none)
+                {
+                    *name
+                } else {
                     return;
                 };
-                let Some(full_module_name) = first.as_string_literal() else {
+                let Some(full_module_name) = name.and_then(Type::as_string_literal) else {
                     return;
                 };
-
-                if rest.iter().any(Option::is_some) {
-                    return;
-                }
 
                 let module_name = full_module_name.value(db);
 
-                if known == KnownFunction::DunderImport && module_name.contains('.') {
+                if self == KnownFunction::DunderImport && module_name.contains('.') {
                     // `__import__("collections.abc")` returns the `collections` module.
                     // `importlib.import_module("collections.abc")` returns the `collections.abc` module.
                     // ty doesn't have a way to represent the return type of the former yet.
@@ -2102,11 +2170,9 @@ impl KnownFunction {
                 let Some(module_name) = ModuleName::new(module_name) else {
                     return;
                 };
-                let importing_file = ImportingFile::File(
-                    builder.file(),
-                    builder.program_environment().resolver_environment(db),
-                );
-                let Some(module) = resolve_module(db, importing_file, &module_name) else {
+                let Some(module) =
+                    resolve_module(db, builder.context.importing_file(), &module_name)
+                else {
                     return;
                 };
 
@@ -2345,37 +2411,31 @@ fn is_instance_truthiness<'db>(
             Truthiness::Ambiguous
         }
 
-        // Create a new intersection that maps type variables to their upper bounds,
-        // and evaluate the truthiness of the `isinstance()` check with that type.
-        // Along the way, short-circuit to `AlwaysTrue` if we find any positive element
-        // that is always true.
         Type::Intersection(intersection) => {
-            let mut effective = IntersectionBuilder::new(db, env);
-            let mut found_tvars_or_newtypes = false;
-
-            for &positive in intersection.positive(db) {
+            let positives = intersection.positive(db);
+            let mut needs_expansion = false;
+            for &positive in positives {
                 if is_instance_truthiness(db, env, positive, class).is_always_true() {
                     return Truthiness::AlwaysTrue;
-                } else if let Type::TypeVar(tvar) = positive {
-                    match tvar.require_bound_or_constraints(db, env) {
-                        TypeVarBoundOrConstraints::UpperBound(bound) => {
-                            effective.add_positive_in_place(bound);
-                        }
-                        TypeVarBoundOrConstraints::Constraints(constraints) => {
-                            effective.add_positive_in_place(constraints.as_type(db, env));
-                        }
-                    }
-                    found_tvars_or_newtypes = true;
-                } else if let Type::NewTypeInstance(newtype) = positive {
-                    found_tvars_or_newtypes = true;
-                    effective.add_positive_in_place(newtype.concrete_base_type(db));
-                } else {
-                    effective.add_positive_in_place(positive);
                 }
+                needs_expansion |= matches!(positive, Type::TypeVar(_) | Type::NewTypeInstance(_));
             }
 
-            if !found_tvars_or_newtypes {
+            // Rebuilding the intersection can compare every pair of positive elements.
+            // Only do that when we need to expand a type variable or newtype.
+            if !needs_expansion {
                 return Truthiness::Ambiguous;
+            }
+
+            let mut effective = IntersectionBuilder::new(db, env);
+            for &positive in positives {
+                effective.add_positive_in_place(match positive {
+                    Type::TypeVar(tvar) => {
+                        tvar.require_bound_or_constraints(db, env).as_type(db, env)
+                    }
+                    Type::NewTypeInstance(newtype) => newtype.concrete_base_type(db),
+                    other => other,
+                });
             }
 
             for &negative in intersection.negative(db) {

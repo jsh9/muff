@@ -11,8 +11,8 @@ use ty_module_resolver::{
 
 use crate::dunder_all::dunder_all_names;
 use crate::reachability::{
-    NarrowingProjector, ReachabilityEvaluationCache, evaluate_reachability,
-    evaluate_reachability_with_cache,
+    NarrowingProjector, PredicateEvaluator, ProjectionSharing, ReachabilityEvaluationCache,
+    evaluate_reachability, evaluate_reachability_with_cache,
 };
 use crate::types::{
     DeclaredType, KnownClass, MemberLookupPolicy, Type, TypeAndQualifiers, TypeQualifiers,
@@ -28,11 +28,12 @@ use ty_python_core::reachability_constraints::{
     ReachabilityConstraints, ScopedReachabilityConstraintId,
 };
 use ty_python_core::scope::ScopeId;
+use ty_python_core::static_dunder_all::{ModuleGetAttr, static_dunder_all};
 use ty_python_core::{
     BindingKind, BindingWithConstraints, BindingWithConstraintsIterator, BoundnessAnalysis,
-    DeclarationSources, DeclarationWithConstraint, DeclarationsIterator,
-    ImportedFinalCandidatesIterator, ProgramFile, Truthiness, global_scope, place_table,
-    use_def_map,
+    DeclarationSources, DeclarationWithConstraint, DeclarationsIterator, FileScopeId,
+    ImportedFinalCandidatesIterator, PlaceTable, ProgramFile, SemanticIndex, Truthiness,
+    global_scope, place_table, semantic_index, use_def_map,
 };
 
 pub(crate) use implicit_globals::{
@@ -197,7 +198,7 @@ impl<'db> DefinedPlace<'db> {
     pub(crate) fn public_type(self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
         match self.public_type_policy {
             PublicTypePolicy::Raw => self.ty,
-            PublicTypePolicy::Promote => self.ty.promote(db, env).promote_singletons(db, env),
+            PublicTypePolicy::Promote => self.ty.promote_for_attribute(db, env),
         }
     }
 }
@@ -484,6 +485,7 @@ pub(crate) fn symbol<'db>(
     symbol_impl(
         db,
         scope,
+        None,
         name,
         RequiresExplicitReExport::No,
         considered_definitions,
@@ -500,12 +502,14 @@ pub(crate) fn symbol<'db>(
 /// Use [`imported_symbol`] to perform the lookup as seen from outside the file (e.g. via imports).
 pub(crate) fn explicit_global_symbol<'db>(
     db: &'db dyn Db,
-    file: ProgramFile<'db>,
+    index: &SemanticIndex<'db>,
     name: &str,
 ) -> PlaceAndQualifiers<'db> {
+    let global = FileScopeId::global();
     symbol_impl(
         db,
-        global_scope(db, file),
+        index.scope_id(global),
+        Some(index.place_table(global)),
         name,
         RequiresExplicitReExport::No,
         ConsideredDefinitions::AllReachable,
@@ -526,7 +530,7 @@ pub(crate) fn global_symbol<'db>(
     name: &str,
 ) -> PlaceAndQualifiers<'db> {
     let env = ProgramEnvironment::from_file(file);
-    explicit_global_symbol(db, file, name).or_fall_back_to(db, &env, || {
+    explicit_global_symbol(db, semantic_index(db, file), name).or_fall_back_to(db, &env, || {
         module_type_implicit_global_symbol(db, file, name)
     })
 }
@@ -544,6 +548,11 @@ pub(crate) fn module_may_define_getattr<'db>(
         return false;
     };
     let file = ProgramFile::new(db, file, env.program(db));
+    // We already looked for __all__ to expand the wildcard import. If that scan
+    // ruled out the hook, we can skip building the imported module's semantic index.
+    if static_dunder_all(db, file).is_some_and(|exports| exports.getattr == ModuleGetAttr::Absent) {
+        return false;
+    }
     place_table(db, global_scope(db, file))
         .symbol_id("__getattr__")
         .is_some()
@@ -593,9 +602,10 @@ pub(crate) fn imported_symbol<'db>(
         symbol_impl(
             db,
             global_scope(db, file),
+            None,
             name,
             requires_explicit_reexport,
-            ConsideredDefinitions::EndOfScope,
+            ConsideredDefinitions::Imported,
         )
     })
     .or_fall_back_to(db, env, || {
@@ -697,6 +707,7 @@ fn builtins_symbol_impl<'db>(
         let found_symbol = symbol_impl(
             db,
             scope,
+            None,
             symbol,
             RequiresExplicitReExport::Yes,
             ConsideredDefinitions::EndOfScope,
@@ -1346,8 +1357,15 @@ pub(crate) fn place_by_id<'db>(
     // If the place is declared, the public type is based on declarations; otherwise, it's based
     // on inference from bindings.
 
+    let cache = match considered_definitions {
+        ConsideredDefinitions::Imported => {
+            ReachabilityEvaluationCache::for_import(db, scope, use_def)
+        }
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::AllReachable => None,
+    };
+    let cache = cache.as_ref();
     let (declarations, imported_final) = match considered_definitions {
-        ConsideredDefinitions::EndOfScope => (
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::Imported => (
             use_def.end_of_scope_declarations(place_id),
             use_def.end_of_scope_imported_final_candidates(place_id),
         ),
@@ -1358,18 +1376,20 @@ pub(crate) fn place_by_id<'db>(
     };
 
     let declared =
-        place_from_declarations_impl(db, &env, declarations, requires_explicit_reexport, None)
+        place_from_declarations_impl(db, &env, declarations, requires_explicit_reexport, cache)
             .with_imported_final_impl(
                 db,
                 &env,
                 imported_final,
                 requires_explicit_reexport,
-                None,
+                cache,
                 false,
             );
 
     let all_considered_bindings = || match considered_definitions {
-        ConsideredDefinitions::EndOfScope => use_def.end_of_scope_bindings(place_id),
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::Imported => {
+            use_def.end_of_scope_bindings(place_id)
+        }
         ConsideredDefinitions::AllReachable => use_def.reachable_bindings(place_id),
     };
 
@@ -1393,7 +1413,7 @@ pub(crate) fn place_by_id<'db>(
             let bindings = all_considered_bindings();
             let boundness_analysis = bindings.boundness_analysis();
             let inferred =
-                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, None);
+                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, cache);
 
             let place = match inferred.place {
                 // Place is possibly undeclared and definitely unbound
@@ -1436,7 +1456,7 @@ pub(crate) fn place_by_id<'db>(
             let bindings = all_considered_bindings();
             let boundness_analysis = bindings.boundness_analysis();
             let mut inferred =
-                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, None)
+                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, cache)
                     .place;
 
             if let Some(declaration) = declaration {
@@ -1589,6 +1609,7 @@ impl<'db> DeclarationsBoundnessEvaluator<'_, 'db> {
 fn symbol_impl<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
+    table: Option<&PlaceTable>,
     name: &str,
     requires_explicit_reexport: RequiresExplicitReExport,
     considered_definitions: ConsideredDefinitions,
@@ -1631,7 +1652,8 @@ fn symbol_impl<'db>(
         }
     }
 
-    place_table(db, scope)
+    table
+        .unwrap_or_else(|| place_table(db, scope))
         .symbol_id(name)
         .map_or_default(|symbol| {
             place_by_id(
@@ -1840,6 +1862,12 @@ fn place_from_bindings_impl<'db>(
     requires_explicit_reexport: RequiresExplicitReExport,
     reachability_cache: Option<&ReachabilityEvaluationCache<'db>>,
 ) -> PlaceWithDefinition<'db> {
+    if bindings_with_constraints.is_unbound() {
+        return PlaceWithDefinition {
+            place: Place::Undefined,
+            first_definition: None,
+        };
+    }
     if !requires_explicit_reexport.is_yes()
         && let Some(binding) = bindings_with_constraints.single_unconstrained_binding()
     {
@@ -1852,6 +1880,11 @@ fn place_from_bindings_impl<'db>(
     let predicates = bindings_with_constraints.predicates();
     let reachability_constraints = bindings_with_constraints.reachability_constraints();
     let boundness_analysis = bindings_with_constraints.boundness_analysis();
+    let sharing = if bindings_with_constraints.as_single().is_some() {
+        ProjectionSharing::Isolated
+    } else {
+        ProjectionSharing::Shared
+    };
     let mut bindings_with_constraints = bindings_with_constraints.peekable();
 
     let is_non_exported = |binding: Definition<'db>| {
@@ -1868,8 +1901,8 @@ fn place_from_bindings_impl<'db>(
     };
     let mut deleted_reachability = Truthiness::AlwaysFalse;
 
-    // Evaluate this lazily because we don't always need it (for example, if there are no visible
-    // bindings at all, we don't need it), and it can cause us to evaluate reachability constraint
+    // Evaluate this lazily because we don't always need it (for example, if there are only
+    // deletions, we don't need it), and it can cause us to evaluate reachability constraint
     // expressions, which is extra work and can lead to cycles.
     let unbound_visibility = || {
         unbound_reachability_constraint.map(|reachability_constraint| {
@@ -1883,6 +1916,7 @@ fn place_from_bindings_impl<'db>(
         })
     };
 
+    let mut saw_unreachable_binding = false;
     let mut first_definition = None;
     let mut provenance = Provenance::Unknown;
     // special handling for synthetic loop header definitions and nested bindings definitions
@@ -1945,7 +1979,7 @@ fn place_from_bindings_impl<'db>(
                 //
                 // ```py
                 // def f1():
-                //     if False:
+                //     if 1 == 2:
                 //         x = 1
                 //     use(x)
                 //
@@ -1959,35 +1993,37 @@ fn place_from_bindings_impl<'db>(
                 //         z = 1
                 //     else:
                 //         z = 2
-                //         return
+                //         if z == 2:
+                //             return
                 //     use(z)
                 // ```
                 //
-                // In the first case, there is a single binding for `x`, but it is not reachable from
-                // the start of the scope. However, the use of `x` is reachable (`unbound_reachability`
-                // is not always-false). This means that `x` is unbound and we should return `None`.
+                // In the first case, there is a single explicit binding for `x`, but it is not
+                // reachable from the start of the scope. However, the use of `x` is reachable
+                // (`unbound_visibility()` returns `Some(Truthiness::AlwaysTrue)`). This means that
+                // `x` is unbound and we should return `Place::Undefined`.
                 //
                 // In the second case, the binding of `y` is reachable, but there is no control flow
                 // path from the beginning of the scope, through that binding, to the use of `y` that
                 // we are investigating. There is also no control flow path from the start of the
-                // scope, through the implicit `y = <unbound>` binding, to the use of `y`. This means
-                // that `unbound_reachability` is always false. Since there are no other bindings, no
-                // control flow path can reach this use of `y`, implying that we are in unreachable
-                // section of code. We return `Never` in order to silence the `unresolve-reference`
-                // diagnostic that would otherwise be emitted at the use of `y`.
+                // scope, through the implicit `y = <unbound>` binding, to the use of `y`. The
+                // assignment to `y` shadows that binding, so `unbound_visibility()` returns `None`.
+                // Since there are no other bindings, no control flow path can reach this use of
+                // `y`, implying that we are in unreachable section of code. We infer `Never` for
+                // `y`. Returning `Place::Undefined` would cause us to infer `Unknown` even though
+                // the `unresolved-reference` diagnostic is suppressed here.
                 //
                 // In the third case, we have two bindings for `z`. The first one is visible (there
                 // is a path of control flow from the start of the scope, through that binding, to
                 // the use of `z`). So we consider the case that we now encounter the second binding
                 // `z = 2`, which is not visible due to the early return. The `z = <unbound>` binding
-                // is not live (shadowed by the other bindings), so `unbound_reachability` is `None`.
-                // Here, we are *not* in an unreachable section of code. However, it is still okay to
-                // return `Never` in this case, because we will union the types of all bindings, and
-                // `Never` will be eliminated automatically.
-
-                if unbound_visibility().is_none_or(Truthiness::is_always_false) {
-                    return Some((Type::Never, static_reachability));
-                }
+                // is not live (shadowed by the other bindings), so `unbound_visibility()` returns
+                // `None`. Here, we are *not* in an unreachable section of code. We ignore `z = 2`
+                // and infer the type of `z` from `z = 1`.
+                //
+                // We defer the `Never` fallback until we've checked all the bindings. If only a
+                // deletion can reach the use, the place is undefined.
+                saw_unreachable_binding = true;
                 return None;
             }
 
@@ -2023,14 +2059,17 @@ fn place_from_bindings_impl<'db>(
                             db,
                             env,
                             narrowing_constraint.narrowing_constraints(),
-                            predicates,
+                            PredicateEvaluator::for_graph(
+                                predicates,
+                                reachability_constraints,
+                                reachability_cache,
+                            ),
                             narrowing_constraint.predicate_narrowing_targets(),
                             binding.place(db),
                             binding_ty,
                         )
-                        .with_reachability_cache(reachability_cache, reachability_constraints)
                     })
-                    .narrow(constraint, binding_ty),
+                    .narrow(constraint, binding_ty, sharing),
             };
             Some((narrowed, static_reachability))
         },
@@ -2085,6 +2124,11 @@ fn place_from_bindings_impl<'db>(
                     .with_provenance(provenance),
             ),
         }
+    } else if saw_unreachable_binding
+        && !deleted_reachability.may_be_true()
+        && unbound_visibility().is_none_or(Truthiness::is_always_false)
+    {
+        Place::bound(Type::Never)
     } else {
         Place::Undefined
     };
@@ -2786,6 +2830,8 @@ pub(crate) enum ConsideredDefinitions {
     /// Consider only the definitions that are "live" at the end of the scope, i.e. those
     /// that have not been shadowed or deleted.
     EndOfScope,
+    /// Consider the definitions live at module exit, assuming initialization succeeded.
+    Imported,
     /// Consider all definitions that are reachable from the start of the scope.
     AllReachable,
 }

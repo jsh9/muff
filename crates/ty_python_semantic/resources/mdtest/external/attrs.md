@@ -358,6 +358,24 @@ class WrongDefault:
         return "0"
 ```
 
+## Missing field name in a default decorator
+
+```py
+from attrs import define, field
+
+@define
+class Person:
+    age: int = field()
+
+    # error: [invalid-syntax] "Expected an expression"
+    # error: [dynamic-function-decorator-return] "Decorator returns `Unknown`"
+    @.default
+    def _default_age(self) -> int:
+        return 0
+
+Person()  # error: [missing-argument] "No argument provided for required parameter `age`"
+```
+
 ## Field converters
 
 A field converter can be specified with `field(converter=...)` or by decorating a method with
@@ -421,6 +439,27 @@ class User:
 
 reveal_type(User.__init__)  # revealed: (self: User, /, age: bytes) -> None
 reveal_type(User(b"36").age)  # revealed: int
+```
+
+Validators run after converters, so the constructor takes `int | None` as an input for `age` here:
+
+```py
+from attrs import Attribute
+
+def convert_age(value: int | None) -> int:
+    return 0 if value is None else value
+
+def non_negative(instance: object, attr: Attribute, value: int) -> None:  # error: [missing-type-argument]
+    if value < 0:
+        raise ValueError
+
+@define
+class Child:
+    age: int = field(default=0, converter=convert_age, validator=non_negative)
+
+reveal_type(Child.__init__)  # revealed: (self: Child, /, age: int | None = ...) -> None
+reveal_type(Child(age=None).age)  # revealed: int
+Child(age="5")  # error: [invalid-argument-type]
 ```
 
 ## Custom initialization

@@ -99,7 +99,7 @@ impl<'db> AttributeWriteRequirement<'db> {
         let missing_slot = object_ty
             .nominal_class(db, env)
             .and_then(|class| class.static_class_literal(db))
-            .is_some_and(|(class, _)| class.lacks_instance_storage(db, attribute));
+            .is_some_and(|class| class.lacks_instance_storage(db, attribute));
         match attribute_setattr_member(
             db,
             env,
@@ -188,7 +188,7 @@ pub(super) fn instance_setattr_dispatch<'db>(
 ) -> Option<FrozenDataclassDispatch<'db>> {
     object_ty
         .nominal_class(db, env)
-        .and_then(|class| class.static_class_literal(db))
+        .and_then(|class| class.static_class_literal_and_specialization(db))
         .and_then(|(class, specialization)| {
             class.inherited_frozen_dataclass_dispatch(db, specialization, "__setattr__", attribute)
         })
@@ -737,7 +737,7 @@ fn instance_attribute_write_requirement<'db>(
                 && object_ty
                     .nominal_class(db, env)
                     .and_then(|class| class.static_class_literal(db))
-                    .is_some_and(|(class, _)| class.lacks_instance_storage(db, attribute))
+                    .is_some_and(|class| class.lacks_instance_storage(db, attribute))
             {
                 InstanceAttributeWriteMember::SetAttr
             } else if let Some(instance_override) = instance_override {
@@ -947,13 +947,8 @@ fn explicit_attribute_write_requirement<'db>(
         } = object_ty.instance_member(db, env, attribute)
     {
         return ExplicitAttributeWriteRequirement::AssignableTo {
-            ty: effective_write_type(
-                db,
-                env,
-                object_ty,
-                attribute,
-                bind_attribute_self_typevars(db, env, ty, object_ty, receiver),
-            ),
+            ty: converter_write_type(db, env, object_ty, attribute, receiver)
+                .unwrap_or_else(|| bind_attribute_self_typevars(db, env, ty, object_ty, receiver)),
             origin,
             qualifiers: qualifiers.union(storage_qualifiers),
         };
@@ -974,14 +969,12 @@ fn explicit_attribute_write_requirement<'db>(
         }
     } else {
         ExplicitAttributeWriteRequirement::AssignableTo {
-            ty: effective_write_type(
-                db,
-                env,
-                object_ty,
-                attribute,
-                attr_ty
-                    .method_shadowing_contract(db, env, receiver.unwrap_or(object_ty))
-                    .unwrap_or_else(|| shadowed_descriptor_write_type(db, env, attr_ty)),
+            ty: converter_write_type(db, env, object_ty, attribute, receiver).unwrap_or_else(
+                || {
+                    attr_ty
+                        .method_shadowing_contract(db, env, receiver.unwrap_or(object_ty))
+                        .unwrap_or_else(|| shadowed_descriptor_write_type(db, env, attr_ty))
+                },
             ),
             origin,
             qualifiers,
@@ -1039,9 +1032,9 @@ fn instance_fallback_write_requirement<'db>(
     else {
         return FallbackAttributeWriteRequirement::PossiblyMissing;
     };
-    let ty = bind_attribute_self_typevars(db, env, ty, object_ty, receiver);
     FallbackAttributeWriteRequirement::AssignableTo {
-        ty: effective_write_type(db, env, object_ty, attribute, ty),
+        ty: converter_write_type(db, env, object_ty, attribute, receiver)
+            .unwrap_or_else(|| bind_attribute_self_typevars(db, env, ty, object_ty, receiver)),
         origin,
         qualifiers,
         possibly_missing: definedness == Definedness::PossiblyUndefined,
@@ -1067,23 +1060,7 @@ fn bind_attribute_self_typevars<'db>(
             bind_attribute_self_typevars(db, env, *ty, object_ty, Some(receiver))
         });
     }
-    // Property accessors are function literals, whose signatures are opaque to the ordinary
-    // `Self`-occurrence check. Their receiver and value annotations still need this binding.
-    if !ty.is_property_instance() && !ty.supports_self_binding(db, env) {
-        return ty;
-    }
-    ty.apply_type_mapping(
-        db,
-        env,
-        &TypeMapping::BindSelf(SelfBinding {
-            ty: receiver,
-            class_literal: object_ty
-                .nominal_class(db, env)
-                .map(|class| class.class_literal(db)),
-            binding_context: None,
-        }),
-        TypeContext::default(),
-    )
+    ty.bind_self_typevars_for_lookup(db, env, object_ty, receiver)
 }
 
 /// Convert a class-attribute fallback into a write type, binding `Self` to the class instance.
@@ -1124,27 +1101,21 @@ fn class_fallback_write_requirement<'db>(
     }
 }
 
-/// Return the accepted type for writes to a declared attribute.
-///
 /// A dataclass field with a converter accepts the converter's input type, not
 /// the field's post-conversion type. For example, a field declared as `int` with a
 /// `(str) -> int` converter is read as `int` but accepts `str` assignments.
-fn effective_write_type<'db>(
+fn converter_write_type<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     object_ty: Type<'db>,
     attribute: &str,
-    attr_ty: Type<'db>,
-) -> Type<'db> {
-    if let Type::NominalInstance(instance) = object_ty
-        && let Some(converter_ty) = instance
-            .class(db, env)
-            .converter_input_type_for_field(db, attribute)
-    {
-        converter_ty
-    } else {
-        attr_ty
-    }
+    receiver: Option<Type<'db>>,
+) -> Option<Type<'db>> {
+    let class = object_ty.nominal_class(db, env)?;
+    let ty = class.converter_input_type_for_field(db, attribute)?;
+    Some(bind_attribute_self_typevars(
+        db, env, ty, object_ty, receiver,
+    ))
 }
 
 /// Return whether a property setter is terminal for this receiver and value type.
@@ -1230,6 +1201,49 @@ fn class_object_assignment_members<'db>(
     })
 }
 
+fn assignment_type_member<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    object_ty: Type<'db>,
+    attribute: &str,
+) -> PlaceAndQualifiers<'db> {
+    // Precise `functools.partial` instances synthesize a refined `__call__` member instead of
+    // using the broad signature from typeshed.
+    if attribute == "__call__"
+        && matches!(
+            object_ty,
+            Type::KnownInstance(KnownInstanceType::FunctoolsPartial(_))
+        )
+    {
+        object_ty.member(db, env, attribute)
+    } else if let Type::ProtocolInstance(protocol) = object_ty
+        && let Some(origin) = protocol.materialized_origin_property(db, attribute)
+    {
+        Type::instance(db, env, *origin).class_member(db, env, attribute)
+    } else {
+        object_ty.class_member(db, env, attribute)
+    }
+}
+
+/// The type that can act as a descriptor when writing this attribute.
+pub(super) fn assignment_descriptor_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    object_ty: Type<'db>,
+    attribute: &str,
+) -> Option<Type<'db>> {
+    let member = assignment_type_member(db, env, object_ty, attribute);
+    // Descriptors must be defined on the receiver's type. Looking for a receiver
+    // fallback here can make the binding depend on other writes to the same attribute.
+    if member.place.is_undefined() {
+        return None;
+    }
+    resolve_assignment_members(db, env, object_ty, attribute, member)?
+        .type_member()?
+        .place
+        .ignore_possibly_undefined()
+}
+
 /// Return the members considered by attribute assignment in lookup-precedence order.
 ///
 /// The type member comes from class-member lookup. A member found directly on the receiver is
@@ -1247,21 +1261,17 @@ pub(super) fn assignment_attribute_members<'db>(
     object_ty: Type<'db>,
     attribute: &str,
 ) -> Option<AssignmentAttributeMembers<'db>> {
-    // Precise `functools.partial` instances synthesize a refined `__call__` member instead of
-    // using the broad signature from typeshed.
-    let type_member = if attribute == "__call__"
-        && matches!(
-            object_ty,
-            Type::KnownInstance(KnownInstanceType::FunctoolsPartial(_))
-        ) {
-        object_ty.member(db, env, attribute)
-    } else if let Type::ProtocolInstance(protocol) = object_ty
-        && let Some(origin) = protocol.materialized_origin_property(db, attribute)
-    {
-        Type::instance(db, env, *origin).class_member(db, env, attribute)
-    } else {
-        object_ty.class_member(db, env, attribute)
-    };
+    let member = assignment_type_member(db, env, object_ty, attribute);
+    resolve_assignment_members(db, env, object_ty, attribute, member)
+}
+
+fn resolve_assignment_members<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    object_ty: Type<'db>,
+    attribute: &str,
+    type_member: PlaceAndQualifiers<'db>,
+) -> Option<AssignmentAttributeMembers<'db>> {
     if let Some(members) =
         class_object_assignment_members(db, env, object_ty, attribute, type_member)
     {

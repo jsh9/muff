@@ -197,6 +197,32 @@ def check(closure: Closure, partial: Partial) -> None:
     assert_type(partial.entries, int | Leaf)
 ```
 
+### Recursive fields with a shared union prefix
+
+Resolving the first eight members leads back to both fields through `Leaf`. Each field retains
+`Leaf` and its own final member.
+
+```py
+from typing import NamedTuple, Union
+
+class Leaf(NamedTuple):
+    value: "Metadata"
+
+class Closure(NamedTuple):
+    entries: Union[int, Leaf, str, bytes, range, bytearray, Exception, memoryview, list[int]]
+
+class Partial(NamedTuple):
+    entries: Union[int, Leaf, str, bytes, range, bytearray, Exception, memoryview, set[int]]
+
+Metadata = Closure | Partial
+
+def check(closure: Closure, partial: Partial) -> None:
+    # revealed: int | Leaf | str | bytes | range | bytearray | Exception | memoryview[Any] | list[int]
+    reveal_type(closure.entries)
+    # revealed: int | Leaf | str | bytes | range | bytearray | Exception | memoryview[Any] | set[int]
+    reveal_type(partial.entries)
+```
+
 ### Explicit dataclass-transform metaclass
 
 `models.pyi`:
@@ -249,18 +275,32 @@ Record()  # error: [missing-argument]
 
 ### Name mismatch diagnostics
 
-<!-- snapshot-diagnostics -->
-
 The assigned variable name should match the `typename` argument:
 
 ```py
 from typing import NamedTuple
 from ty_extensions._internal import is_subtype_of
 
-# error: [mismatched-namedtuple-name]
+# snapshot: mismatched-namedtuple-name
 Mismatch = NamedTuple("WrongName", [("x", int)])
 reveal_type(Mismatch)  # revealed: <class 'WrongName'>
 reveal_type(is_subtype_of(Mismatch, tuple[int]))  # revealed: ConstraintSet[Literal[True]]
+```
+
+```snapshot
+info[mismatched-namedtuple-name]: The name passed to `NamedTuple` must match the variable it is assigned to
+ --> src/mdtest_snippet.py:5:23
+  |
+5 | Mismatch = NamedTuple("WrongName", [("x", int)])
+  |                       ^^^^^^^^^^^ Expected "Mismatch", got "WrongName"
+help: Use `"Mismatch"` as the name
+  |
+4 | # snapshot: mismatched-namedtuple-name
+  - Mismatch = NamedTuple("WrongName", [("x", int)])
+5 + Mismatch = NamedTuple("Mismatch", [("x", int)])
+6 | reveal_type(Mismatch)  # revealed: <class 'WrongName'>
+  |
+note: This is an unsafe fix and may change runtime behavior
 ```
 
 ### Name comparison through type aliases
@@ -312,6 +352,21 @@ Keyword = namedtuple(typename="class", field_names="x", rename=True)
 
 # Soft keywords are valid type names.
 match = namedtuple("match", "x")  # ok
+```
+
+Python normalizes the fullwidth identifier `ｃｌａｓｓ` to `class`. Since `namedtuple` rejects `"class"`
+as a type name, ty reports the mismatch without suggesting a replacement.
+
+```py
+ｃｌａｓｓ = namedtuple("Record", [])  # snapshot: mismatched-namedtuple-name
+```
+
+```snapshot
+info[mismatched-namedtuple-name]: The name passed to `namedtuple` must match the variable it is assigned to
+  --> src/mdtest_snippet.py:12:20
+   |
+12 | ｃｌａｓｓ = namedtuple("Record", [])  # snapshot: mismatched-namedtuple-name
+   |                         ^^^^^^^^ Expected "class", got "Record"
 ```
 
 ### Functional syntax with string annotations
@@ -1086,8 +1141,6 @@ Point4(x=46, y=72)  # no error
 
 ### Definition
 
-<!-- snapshot-diagnostics -->
-
 Fields without default values must come before fields with.
 
 ```py
@@ -1095,50 +1148,129 @@ from typing import NamedTuple
 
 class Location(NamedTuple):
     altitude: float = 0.0
-    # error: [invalid-named-tuple] "NamedTuple field without default value cannot follow field(s) with default value(s): Field `latitude` defined here without a default value"
+    # snapshot: invalid-named-tuple
     latitude: float
-    # error: [invalid-named-tuple] "NamedTuple field without default value cannot follow field(s) with default value(s): Field `longitude` defined here without a default value"
+    # snapshot: invalid-named-tuple
     longitude: float
+```
 
+```snapshot
+error[invalid-named-tuple]: NamedTuple field without default value cannot follow field(s) with default value(s)
+ --> src/mdtest_snippet.py:6:5
+  |
+4 |     altitude: float = 0.0
+  |     --------------------- Earlier field `altitude` defined here with a default value
+5 |     # snapshot: invalid-named-tuple
+6 |     latitude: float
+  |     ^^^^^^^^^^^^^^^ Field `latitude` defined here without a default value
+
+error[invalid-named-tuple]: NamedTuple field without default value cannot follow field(s) with default value(s)
+ --> src/mdtest_snippet.py:8:5
+  |
+4 |     altitude: float = 0.0
+  |     --------------------- Earlier field `altitude` defined here with a default value
+5 |     # snapshot: invalid-named-tuple
+6 |     latitude: float
+7 |     # snapshot: invalid-named-tuple
+8 |     longitude: float
+  |     ^^^^^^^^^^^^^^^^ Field `longitude` defined here without a default value
+```
+
+```py
 class StrangeLocation(NamedTuple):
     altitude: float
     altitude: float = 0.0
     altitude: float
     altitude: float = 0.0
-    latitude: float  # error: [invalid-named-tuple]
-    longitude: float  # error: [invalid-named-tuple]
+    latitude: float  # snapshot: invalid-named-tuple
+    longitude: float  # snapshot: invalid-named-tuple
+```
 
+```snapshot
+error[invalid-named-tuple]: NamedTuple field without default value cannot follow field(s) with default value(s)
+  --> src/mdtest_snippet.py:14:5
+   |
+13 |     altitude: float = 0.0
+   |     --------------------- Earlier field `altitude` defined here with a default value
+14 |     latitude: float  # snapshot: invalid-named-tuple
+   |     ^^^^^^^^^^^^^^^ Field `latitude` defined here without a default value
+
+error[invalid-named-tuple]: NamedTuple field without default value cannot follow field(s) with default value(s)
+  --> src/mdtest_snippet.py:15:5
+   |
+13 |     altitude: float = 0.0
+   |     --------------------- Earlier field `altitude` defined here with a default value
+14 |     latitude: float  # snapshot: invalid-named-tuple
+15 |     longitude: float  # snapshot: invalid-named-tuple
+   |     ^^^^^^^^^^^^^^^^ Field `longitude` defined here without a default value
+```
+
+```py
 class VeryStrangeLocation(NamedTuple):
     altitude: float = 0.0
-    latitude: float  # error: [invalid-named-tuple]
-    longitude: float  # error: [invalid-named-tuple]
+    latitude: float  # snapshot: invalid-named-tuple
+    longitude: float  # snapshot: invalid-named-tuple
     altitude: float = 0.0
 ```
 
-### Multiple Inheritance
+```snapshot
+error[invalid-named-tuple]: NamedTuple field without default value cannot follow field(s) with default value(s)
+  --> src/mdtest_snippet.py:18:5
+   |
+18 |     latitude: float  # snapshot: invalid-named-tuple
+   |     ^^^^^^^^^^^^^^^ Field `latitude` defined here without a default value
+info: Earlier field `altitude` was defined with a default value
 
-<!-- snapshot-diagnostics -->
+error[invalid-named-tuple]: NamedTuple field without default value cannot follow field(s) with default value(s)
+  --> src/mdtest_snippet.py:19:5
+   |
+19 |     longitude: float  # snapshot: invalid-named-tuple
+   |     ^^^^^^^^^^^^^^^^ Field `longitude` defined here without a default value
+info: Earlier field `altitude` was defined with a default value
+```
+
+### Multiple Inheritance
 
 Multiple inheritance is not supported for `NamedTuple` classes except with `Generic`:
 
 ```py
 from typing import NamedTuple, Protocol
 
-# error: [invalid-named-tuple] "NamedTuple class `C` cannot use multiple inheritance except with `Generic[]`"
+# snapshot: invalid-named-tuple
 class C(NamedTuple, object):
     id: int
 
 # fmt: off
 
 class D(
-    int,  # error: [invalid-named-tuple]
+    int,  # snapshot: invalid-named-tuple
     NamedTuple
 ): ...
 
 # fmt: on
 
-# error: [invalid-named-tuple]
+# snapshot: invalid-named-tuple
 class E(NamedTuple, Protocol): ...
+```
+
+```snapshot
+error[invalid-named-tuple]: NamedTuple class `C` cannot use multiple inheritance except with `Generic[]`
+ --> src/mdtest_snippet.py:4:21
+  |
+4 | class C(NamedTuple, object):
+  |                     ^^^^^^
+
+error[invalid-named-tuple]: NamedTuple class `D` cannot use multiple inheritance except with `Generic[]`
+  --> src/mdtest_snippet.py:10:5
+   |
+10 |     int,  # snapshot: invalid-named-tuple
+   |     ^^^
+
+error[invalid-named-tuple]: NamedTuple class `E` cannot use multiple inheritance except with `Generic[]`
+  --> src/mdtest_snippet.py:17:21
+   |
+17 | class E(NamedTuple, Protocol): ...
+   |                     ^^^^^^^^
 ```
 
 However, as explained above, for `class Foo(namedtuple("Foo", ...)): ...` the outer class is not
@@ -1430,21 +1562,22 @@ T = TypeVar("T")
 # TODO: ideally this would create a generic namedtuple class
 Pair = NamedTuple("Pair", [("first", T), ("second", T)])
 
-# For now, the TypeVar is not specialized, so the field types remain as `T@Pair` and argument type
-# errors are emitted when calling the constructor.
 reveal_type(Pair)  # revealed: <class 'Pair'>
 
+# For now, ty treats both fields as holding the `TypeVar` object `T` itself, so it rejects both
+# integers passed to `Pair`.
+#
 # error: [invalid-argument-type]
 # error: [invalid-argument-type]
 reveal_type(Pair(1, 2))  # revealed: Pair
 
 # error: [invalid-argument-type]
 # error: [invalid-argument-type]
-reveal_type(Pair(1, 2).first)  # revealed: TypeVar
+reveal_type(Pair(1, 2).first)  # revealed: <TypeVar instance 'T'>
 
 # error: [invalid-argument-type]
 # error: [invalid-argument-type]
-reveal_type(Pair(1, 2).second)  # revealed: TypeVar
+reveal_type(Pair(1, 2).second)  # revealed: <TypeVar instance 'T'>
 ```
 
 ## Attributes on `NamedTuple`
@@ -1890,13 +2023,11 @@ super(F, F(42))  # fine
 
 ## NamedTuples cannot have field names starting with underscores
 
-<!-- snapshot-diagnostics -->
-
 ```py
 from typing import NamedTuple
 
 class Foo(NamedTuple):
-    # error: [invalid-named-tuple] "NamedTuple field `_bar` cannot start with an underscore"
+    # snapshot: invalid-named-tuple
     _bar: int
 
 class Bar(NamedTuple):
@@ -1906,26 +2037,72 @@ class Baz(Bar):
     _whatever: str  # `Baz` is not a NamedTuple class, so this is fine
 ```
 
+```snapshot
+error[invalid-named-tuple]: NamedTuple field name cannot start with an underscore
+ --> src/mdtest_snippet.py:5:5
+  |
+5 |     _bar: int
+  |     ^^^^^^^^^ Class definition will raise `TypeError` at runtime due to this field
+```
+
 The same validation applies to the functional `typing.NamedTuple` syntax:
 
 ```py
 from typing import NamedTuple
 
-# error: [invalid-named-tuple] "Field name `_x` in `NamedTuple()` cannot start with an underscore"
+# snapshot: invalid-named-tuple
 Underscore = NamedTuple("Underscore", [("_x", int), ("y", str)])
 reveal_type(Underscore)  # revealed: <class 'Underscore'>
+```
 
-# error: [invalid-named-tuple] "Field name `class` in `NamedTuple()` cannot be a Python keyword"
+```snapshot
+error[invalid-named-tuple]: Field name `_x` in `NamedTuple()` cannot start with an underscore
+  --> src/mdtest_snippet.py:15:39
+   |
+15 | Underscore = NamedTuple("Underscore", [("_x", int), ("y", str)])
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^^^^ Will raise `ValueError` at runtime
+```
+
+```py
+# snapshot: invalid-named-tuple
 Keyword = NamedTuple("Keyword", [("x", int), ("class", str)])
 reveal_type(Keyword)  # revealed: <class 'Keyword'>
+```
 
-# error: [invalid-named-tuple] "Duplicate field name `x` in `NamedTuple()`"
+```snapshot
+error[invalid-named-tuple]: Field name `class` in `NamedTuple()` cannot be a Python keyword
+  --> src/mdtest_snippet.py:18:33
+   |
+18 | Keyword = NamedTuple("Keyword", [("x", int), ("class", str)])
+   |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Will raise `ValueError` at runtime
+```
+
+```py
+# snapshot: invalid-named-tuple
 Duplicate = NamedTuple("Duplicate", [("x", int), ("y", str), ("x", float)])
 reveal_type(Duplicate)  # revealed: <class 'Duplicate'>
+```
 
-# error: [invalid-named-tuple] "Field name `not valid` in `NamedTuple()` is not a valid identifier"
+```snapshot
+error[invalid-named-tuple]: Duplicate field name `x` in `NamedTuple()`
+  --> src/mdtest_snippet.py:21:37
+   |
+21 | Duplicate = NamedTuple("Duplicate", [("x", int), ("y", str), ("x", float)])
+   |                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Field `x` already defined; will raise `ValueError` at runtime
+```
+
+```py
+# snapshot: invalid-named-tuple
 Invalid = NamedTuple("Invalid", [("not valid", int), ("ok", str)])
 reveal_type(Invalid)  # revealed: <class 'Invalid'>
+```
+
+```snapshot
+error[invalid-named-tuple]: Field name `not valid` in `NamedTuple()` is not a valid identifier
+  --> src/mdtest_snippet.py:24:33
+   |
+24 | Invalid = NamedTuple("Invalid", [("not valid", int), ("ok", str)])
+   |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Will raise `ValueError` at runtime
 ```
 
 ## NamedTuple fields cannot be qualified with `ClassVar` or `Final`
@@ -2267,8 +2444,6 @@ X = dataclass(NamedTuple("X", [("x", int)]))
 
 ## Edge case: multiple reachable definitions with distinct issues
 
-<!-- snapshot-diagnostics -->
-
 ```py
 from typing import NamedTuple
 
@@ -2277,13 +2452,35 @@ def coinflip() -> bool:
 
 class Foo(NamedTuple):
     if coinflip():
-        _asdict: bool  # error: [invalid-named-tuple] "NamedTuple field `_asdict` cannot start with an underscore"
+        _asdict: bool  # snapshot: invalid-named-tuple
     else:
         # TODO: there should only be one diagnostic here...
         #
-        # error: [invalid-named-tuple] "Cannot overwrite NamedTuple attribute `_asdict`"
-        # error: [invalid-named-tuple] "Cannot overwrite NamedTuple attribute `_asdict`"
+        # snapshot: invalid-named-tuple
+        # snapshot: invalid-named-tuple
         _asdict = True
+```
+
+```snapshot
+error[invalid-named-tuple]: NamedTuple field name cannot start with an underscore
+ --> src/mdtest_snippet.py:8:9
+  |
+8 |         _asdict: bool  # snapshot: invalid-named-tuple
+  |         ^^^^^^^^^^^^^ Class definition will raise `TypeError` at runtime due to this field
+
+error[invalid-named-tuple]: Cannot overwrite NamedTuple attribute `_asdict`
+  --> src/mdtest_snippet.py:14:9
+   |
+14 |         _asdict = True
+   |         ^^^^^^^
+info: This will cause the class creation to fail at runtime
+
+error[invalid-named-tuple]: Cannot overwrite NamedTuple attribute `_asdict`
+  --> src/mdtest_snippet.py:14:9
+   |
+14 |         _asdict = True
+   |         ^^^^^^^
+info: This will cause the class creation to fail at runtime
 ```
 
 ## `super().__new__` in `NamedTuple` subclasses

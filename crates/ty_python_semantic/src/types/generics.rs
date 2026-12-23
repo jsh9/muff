@@ -64,17 +64,21 @@ pub(crate) fn enclosing_generic_contexts<'db>(
 }
 
 /// Returns the binding contexts introduced by the given scope or any enclosing scope.
-pub(crate) fn enclosing_binding_contexts<'a, 'db>(
-    index: &'a SemanticIndex<'db>,
+pub(crate) fn enclosing_binding_contexts<'db>(
+    db: &'db dyn Db,
+    index: &SemanticIndex<'db>,
     scope: FileScopeId,
-) -> impl Iterator<Item = BindingContext<'db>> + 'a {
+) -> impl Iterator<Item = BindingContext<'db>> {
     index
         .ancestor_scopes(scope)
-        .filter_map(|(_, ancestor_scope)| match ancestor_scope.node() {
-            NodeWithScopeKind::Class(node) => Some(index.expect_single_definition(node).into()),
-            NodeWithScopeKind::Function(node) => Some(index.expect_single_definition(node).into()),
-            NodeWithScopeKind::TypeAlias(node) => Some(index.expect_single_definition(node).into()),
-            _ => None,
+        .filter_map(|(_, ancestor_scope)| {
+            let definition = match ancestor_scope.node() {
+                NodeWithScopeKind::Class(node) => index.expect_single_definition(db, node),
+                NodeWithScopeKind::Function(node) => index.expect_single_definition(db, node),
+                NodeWithScopeKind::TypeAlias(node) => index.expect_single_definition(db, node),
+                _ => return None,
+            };
+            Some(definition.into())
         })
 }
 
@@ -176,7 +180,7 @@ fn find_typevar_binding<'db>(
     // and the class body in the ancestor chain.
     if matches!(typevar.kind(db), TypeVarKind::TypingSelf { .. }) {
         if let Some(class_node) = index.scope(containing_scope).node().as_class() {
-            let definition = index.expect_single_definition(class_node);
+            let definition = index.expect_single_definition(db, class_node);
             return Some(typevar.with_binding_context(db, definition));
         }
 
@@ -185,7 +189,7 @@ fn find_typevar_binding<'db>(
                 match inner.node() {
                     NodeWithScopeKind::Function(function)
                     | NodeWithScopeKind::FunctionTypeParameters(function) => {
-                        let definition = index.expect_single_definition(function);
+                        let definition = index.expect_single_definition(db, function);
                         return Some(typevar.with_binding_context(db, definition));
                     }
                     _ => {}
@@ -207,7 +211,7 @@ fn find_typevar_binding<'db>(
                 .definition(db)
                 .is_some_and(|definition| definition.file_scope(db) == ancestor_scope_id)
             {
-                let definition = index.expect_single_definition(function);
+                let definition = index.expect_single_definition(db, function);
                 return Some(typevar.with_binding_context(db, definition));
             }
             continue;
@@ -215,7 +219,7 @@ fn find_typevar_binding<'db>(
         if typevar.is_paramspec(db)
             && let NodeWithScopeKind::Function(function) = ancestor_scope.node()
         {
-            let definition = index.expect_single_definition(function);
+            let definition = index.expect_single_definition(db, function);
             if let Some(function_ty) =
                 infer_definition_types(db, definition).function_type(definition)
             {
@@ -355,7 +359,24 @@ pub struct GenericContext<'db> {
     pub(crate) program: Program<'db>,
 
     #[returns(ref)]
-    variables_inner: FxOrderMap<BoundTypeVarIdentity<'db>, BoundTypeVarInstance<'db>>,
+    variables_inner: FxOrderMap<BoundTypeVarIdentity<'db>, GenericParameter<'db>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub struct GenericParameter<'db> {
+    variable: BoundTypeVarInstance<'db>,
+    explicit_variance: Option<TypeVarVariance>,
+}
+
+impl<'db> GenericParameter<'db> {
+    fn variance(self, db: &'db dyn Db) -> TypeVarVariance {
+        self.explicit_variance
+            .unwrap_or_else(|| self.variable.variance(db))
+    }
+
+    fn specialization_variance(self, db: &'db dyn Db) -> TypeVarVariance {
+        adjust_paramspec_variance(db, self.variable, self.variance(db))
+    }
 }
 
 pub(super) fn walk_generic_context<'db, V: TypeVisitor<'db> + ?Sized>(
@@ -394,18 +415,18 @@ impl<'db> GenericContext<'db> {
     ) -> Option<Self> {
         match node {
             NodeWithScopeKind::Class(class) => {
-                let definition = index.expect_single_definition(class);
+                let definition = index.expect_single_definition(db, class);
                 original_class_type(db, definition)?.generic_context(db)
             }
             NodeWithScopeKind::Function(function) => {
-                let definition = index.expect_single_definition(function);
+                let definition = index.expect_single_definition(db, function);
                 infer_definition_types(db, definition)
                     .function_type(definition)?
                     .last_definition_signature(db)
                     .generic_context
             }
             NodeWithScopeKind::TypeAlias(type_alias) => {
-                let definition = index.expect_single_definition(type_alias);
+                let definition = index.expect_single_definition(db, type_alias);
                 binding_type(db, definition)
                     .as_type_alias()?
                     .as_pep_695_type_alias()?
@@ -425,7 +446,7 @@ impl<'db> GenericContext<'db> {
         index: &SemanticIndex<'db>,
     ) -> Option<Self> {
         if let NodeWithScopeKind::Function(function) = node {
-            let definition = index.expect_single_definition(function);
+            let definition = index.expect_single_definition(db, function);
             infer_definition_types(db, definition)
                 .function_type(definition)?
                 .last_definition_raw_signature(db, ReturnCallableTypeVarScope::Lexical)
@@ -479,7 +500,13 @@ impl<'db> GenericContext<'db> {
     ) -> Self {
         let mut variables = type_params
             .into_iter()
-            .map(|variable| (variable.identity(db), variable))
+            .map(|variable| {
+                let parameter = GenericParameter {
+                    variable,
+                    explicit_variance: variable.typevar(db).explicit_variance(db),
+                };
+                (variable.identity(db), parameter)
+            })
             .collect::<FxOrderMap<_, _>>();
         assert!(!variables.is_empty(), "a generic context must be nonempty");
         variables.shrink_to_fit();
@@ -494,10 +521,7 @@ impl<'db> GenericContext<'db> {
         Self::from_typevar_instances_in_program(
             db,
             program,
-            self.variables_inner(db)
-                .values()
-                .chain(other.variables_inner(db).values())
-                .copied(),
+            self.variables(db).chain(other.variables(db)),
         )
     }
 
@@ -547,11 +571,45 @@ impl<'db> GenericContext<'db> {
         TypeVarSet::from_typevars(db, self.variables(db))
     }
 
+    /// Returns whether omitting this argument preserves inference and diagnostic recovery.
+    ///
+    /// Structural inference can extract bounds from a matching union member or replace
+    /// a literal with its fallback instance. Even when inference has nothing to do,
+    /// recovery still needs the original pair if it can fail or constrain a variable.
+    pub(super) fn is_unconstrained_argument(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        formal: Type<'db>,
+        actual: Type<'db>,
+    ) -> bool {
+        if formal == actual {
+            return true;
+        }
+
+        match inference_step(db, env, self, formal, actual) {
+            InferenceStep::Structural(..) => false,
+            InferenceStep::Skip | InferenceStep::Relate => actual
+                .inference_relation(
+                    db,
+                    env,
+                    formal,
+                    self.inferable_typevars(db),
+                    ConstraintProvenance::INFERRED,
+                )
+                .is_some_and(|relation| {
+                    relation.query(|_, when| when.is_trivially_always_satisfied())
+                }),
+        }
+    }
+
     pub(crate) fn variables(
         self,
         db: &'db dyn Db,
     ) -> impl ExactSizeIterator<Item = BoundTypeVarInstance<'db>> + Clone {
-        self.variables_inner(db).values().copied()
+        self.variables_inner(db)
+            .values()
+            .map(|parameter| parameter.variable)
     }
 
     pub(super) fn variable_index(
@@ -591,11 +649,7 @@ impl<'db> GenericContext<'db> {
         binding_context: Definition<'db>,
         type_param_node: &ast::TypeParam,
     ) -> Option<BoundTypeVarInstance<'db>> {
-        let definition = match type_param_node {
-            ast::TypeParam::TypeVar(node) => index.expect_single_definition(node),
-            ast::TypeParam::ParamSpec(node) => index.expect_single_definition(node),
-            ast::TypeParam::TypeVarTuple(node) => index.expect_single_definition(node),
-        };
+        let definition = index.expect_single_definition(db, type_param_node);
         let declared = inferred_declaration(db, definition).declared()?;
         let Type::KnownInstance(KnownInstanceType::TypeVar(typevar)) = declared.inner_type()?
         else {
@@ -1182,12 +1236,18 @@ impl<'db> GenericContext<'db> {
 ///
 /// TODO: Handle nested specializations better, with actual parent links to the specialization of
 /// the lexically containing context.
-#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+#[salsa::interned(debug, constructor=new_internal, heap_size=ruff_memory_usage::heap_size)]
 pub struct Specialization<'db> {
-    #[returns(copy)]
-    pub(crate) generic_context: GenericContext<'db>,
-    #[returns(deref)]
-    pub(crate) types: Box<[Type<'db>]>,
+    #[returns(ref)]
+    fields: SpecializationFields<'db>,
+}
+
+/// Store the fields together so mapping nested arguments only needs one Salsa lookup
+/// per specialization. The interner owns the arguments, but a lookup can borrow them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, get_size2::GetSize, salsa::SalsaValue)]
+pub struct SpecializationFields<'db, T = Box<[Type<'db>]>> {
+    generic_context: GenericContext<'db>,
+    types: T,
     /// The materialization kind of the specialization. For example, given an invariant
     /// generic type `A`, `Top[A[Any]]` is a supertype of all materializations of `A[Any]`,
     /// and is represented here with `Some(MaterializationKind::Top)`. Similarly,
@@ -1195,17 +1255,122 @@ pub struct Specialization<'db> {
     /// with `Some(MaterializationKind::Bottom)`.
     /// The `materialization_kind` field may be non-`None` only if the specialization contains
     /// dynamic types in invariant positions or positions with constrained type variables.
-    #[returns(copy)]
-    pub(crate) materialization_kind: Option<MaterializationKind>,
+    materialization_kind: Option<MaterializationKind>,
 
     /// For specializations of `tuple`, we also store more detailed information about the tuple's
     /// elements, above what the class's (single) typevar can represent.
-    #[returns(copy)]
     tuple_inner: Option<TupleType<'db>>,
+}
+
+/// Use the same fields and hash for lookups as for stored specializations.
+/// The wrapper keeps our lookup implementation disjoint from Salsa's blanket
+/// implementation of `Lookup<T> for T` when the caller already owns a boxed slice.
+#[derive(Hash)]
+struct SpecializationKey<'db, T>(SpecializationFields<'db, T>);
+
+impl<'db, T: salsa::Lookup<Box<[Type<'db>]>>> salsa::Lookup<SpecializationFields<'db>>
+    for SpecializationKey<'db, T>
+{
+    fn into_owned(self) -> SpecializationFields<'db> {
+        let SpecializationFields {
+            generic_context,
+            types,
+            materialization_kind,
+            tuple_inner,
+        } = self.0;
+        SpecializationFields {
+            generic_context,
+            types: types.into_owned(),
+            materialization_kind,
+            tuple_inner,
+        }
+    }
+}
+
+impl<'db, T> salsa::HashEqLike<SpecializationKey<'db, T>> for SpecializationFields<'db>
+where
+    Box<[Type<'db>]>: salsa::HashEqLike<T>,
+{
+    fn eq(&self, key: &SpecializationKey<'db, T>) -> bool {
+        let SpecializationFields {
+            generic_context,
+            ref types,
+            materialization_kind,
+            tuple_inner,
+        } = key.0;
+        self.generic_context == generic_context
+            && salsa::HashEqLike::eq(&self.types, types)
+            && self.materialization_kind == materialization_kind
+            && self.tuple_inner == tuple_inner
+    }
 }
 
 // The Salsa heap is tracked separately.
 impl get_size2::GetSize for Specialization<'_> {}
+
+/// Keep a single replacement on the stack so we can pass a borrowed slice to
+/// Salsa. Only a new specialization needs to allocate storage for that argument.
+enum MappedArguments<'db> {
+    Unchanged,
+    One(Type<'db>),
+    Many(Vec<Type<'db>>),
+}
+
+impl<'db> SpecializationFields<'db> {
+    fn map_arguments(
+        &self,
+        db: &'db dyn Db,
+        mut map: impl FnMut(usize, GenericParameter<'db>, Type<'db>) -> Type<'db>,
+    ) -> MappedArguments<'db> {
+        let types = &self.types;
+        let mut changed = Vec::new();
+        let mut parameters = self.generic_context.variables_inner(db).values().copied();
+        for (index, &ty) in types.iter().enumerate() {
+            let Some(parameter) = parameters.next() else {
+                break;
+            };
+            let mapped = map(index, parameter, ty);
+            if changed.is_empty() {
+                if mapped == ty {
+                    continue;
+                }
+                if types.len() == 1 {
+                    return MappedArguments::One(mapped);
+                }
+                changed.reserve_exact(types.len());
+                changed.extend_from_slice(&types[..index]);
+            }
+            changed.push(mapped);
+        }
+
+        if changed.is_empty() {
+            MappedArguments::Unchanged
+        } else {
+            MappedArguments::Many(changed)
+        }
+    }
+
+    fn with_mapped_arguments(
+        &self,
+        db: &'db dyn Db,
+        mapped: MappedArguments<'db>,
+        materialization_kind: Option<MaterializationKind>,
+        tuple_inner: Option<TupleType<'db>>,
+    ) -> Specialization<'db> {
+        let types = match mapped {
+            MappedArguments::Unchanged => Cow::Borrowed(self.types.as_ref()),
+            MappedArguments::One(ref ty) => Cow::Borrowed(std::slice::from_ref(ty)),
+            MappedArguments::Many(types) => Cow::Owned(types),
+        };
+        Specialization::new(
+            db,
+            self.generic_context,
+            types,
+            materialization_kind,
+            tuple_inner,
+        )
+    }
+}
 
 /// Visit specialization arguments and the generic declaration.
 pub(super) fn walk_specialization<'db, V: TypeVisitor<'db> + ?Sized>(
@@ -1232,6 +1397,70 @@ pub(super) fn walk_specialization_types<'db, V: TypeVisitor<'db> + ?Sized>(
 }
 
 impl<'db> Specialization<'db> {
+    pub(crate) fn new<T>(
+        db: &'db dyn Db,
+        generic_context: GenericContext<'db>,
+        types: T,
+        materialization_kind: Option<MaterializationKind>,
+        tuple_inner: Option<TupleType<'db>>,
+    ) -> Self
+    where
+        T: salsa::Lookup<Box<[Type<'db>]>> + std::hash::Hash,
+        Box<[Type<'db>]>: salsa::HashEqLike<T>,
+    {
+        Self::new_internal(
+            db,
+            SpecializationKey(SpecializationFields {
+                generic_context,
+                types,
+                materialization_kind,
+                tuple_inner,
+            }),
+        )
+    }
+
+    pub(crate) fn generic_context(self, db: &'db dyn Db) -> GenericContext<'db> {
+        self.fields(db).generic_context
+    }
+
+    pub fn types(self, db: &'db dyn Db) -> &'db [Type<'db>] {
+        &self.fields(db).types
+    }
+
+    pub(crate) fn materialization_kind(self, db: &'db dyn Db) -> Option<MaterializationKind> {
+        self.fields(db).materialization_kind
+    }
+
+    fn tuple_inner(self, db: &'db dyn Db) -> Option<TupleType<'db>> {
+        self.fields(db).tuple_inner
+    }
+
+    /// Check whether disjoint literal arguments rule out subtyping in both directions.
+    ///
+    /// Every argument must satisfy its variance check. Materialization preserves a
+    /// literal argument even when it changes other arguments, so one disjoint pair
+    /// suffices for covariance, contravariance, or invariance. Inferred bivariance
+    /// defaults to covariance. Tuples compare their elements instead.
+    pub(super) fn has_incomparable_literal_argument(self, db: &'db dyn Db, other: Self) -> bool {
+        let left = self.fields(db);
+        let right = other.fields(db);
+        if left.tuple_inner.is_some()
+            || right.tuple_inner.is_some()
+            || left.materialization_kind.is_some()
+            || right.materialization_kind.is_some()
+        {
+            return false;
+        }
+
+        left.types
+            .iter()
+            .zip(right.types.iter())
+            .any(|(a, b)| match (a, b) {
+                (Type::LiteralValue(a), Type::LiteralValue(b)) => a.is_disjoint_from(db, *b),
+                _ => false,
+            })
+    }
+
     /// Merge cycle iterations that differ only by gradual `Unknown` type arguments.
     ///
     /// Known argument mismatches are not merged because doing so would be unsound for invariant
@@ -1273,29 +1502,14 @@ impl<'db> Specialization<'db> {
     fn map_types(
         self,
         db: &'db dyn Db,
-        mut map: impl FnMut(usize, BoundTypeVarInstance<'db>, Type<'db>) -> Type<'db>,
+        map: impl FnMut(usize, GenericParameter<'db>, Type<'db>) -> Type<'db>,
     ) -> Cow<'db, [Type<'db>]> {
-        let types = self.types(db);
-        let mut mapped_types: Option<Vec<Type<'db>>> = None;
-
-        for (index, (typevar, ty)) in self
-            .generic_context(db)
-            .variables(db)
-            .zip(types.iter().copied())
-            .enumerate()
-        {
-            let mapped_ty = map(index, typevar, ty);
-            if let Some(mapped_types) = &mut mapped_types {
-                mapped_types.push(mapped_ty);
-            } else if mapped_ty != ty {
-                let mut changed_types = Vec::with_capacity(types.len());
-                changed_types.extend_from_slice(&types[..index]);
-                changed_types.push(mapped_ty);
-                mapped_types = Some(changed_types);
-            }
+        let original = self.fields(db);
+        match original.map_arguments(db, map) {
+            MappedArguments::Unchanged => Cow::Borrowed(&original.types),
+            MappedArguments::One(ty) => Cow::Owned(vec![ty]),
+            MappedArguments::Many(mapped) => Cow::Owned(mapped),
         }
-
-        mapped_types.map_or(Cow::Borrowed(types), Cow::Owned)
     }
 
     /// Intersects gradual type arguments with their type parameters' upper bounds.
@@ -1305,11 +1519,11 @@ impl<'db> Specialization<'db> {
     /// materialize the member in either direction without losing that bound.
     pub(super) fn with_typevar_bounds(self, db: &'db dyn Db) -> Self {
         let env = ProgramEnvironment::from_program(self.generic_context(db).program(db));
-        let types = self.map_types(db, |_, typevar, ty| {
+        let types = self.map_types(db, |_, parameter, ty| {
             if !any_over_type_expanding_aliases(db, &env, ty, |ty| ty.is_dynamic()) {
                 return ty;
             }
-            let Some(upper_bound) = typevar.top_materialized_upper_bound(db) else {
+            let Some(upper_bound) = parameter.variable.top_materialized_upper_bound(db) else {
                 return ty;
             };
             IntersectionType::from_two_elements(db, &env, ty, upper_bound)
@@ -1467,13 +1681,15 @@ impl<'db> Specialization<'db> {
             return self.materialize_impl(db, *materialization_kind, visitor);
         }
 
-        let mut new_materialization_kind = self.materialization_kind(db);
-        let types = self.map_types(db, |i, typevar, ty| {
+        let original = self.fields(db);
+        let mut new_materialization_kind = original.materialization_kind;
+        let mapped = original.map_arguments(db, |i, parameter, ty| {
             let tcx = TypeContext::preference(tcx.get(i).copied());
             if type_mapping.is_structural() {
                 return ty.apply_type_mapping_impl(db, type_mapping, tcx, visitor);
             }
-            match (typevar.variance(db), type_mapping) {
+            let variance = parameter.variance(db);
+            match (variance, type_mapping) {
                 (
                     TypeVarVariance::Invariant,
                     TypeMapping::ApplySpecializationWithMaterialization {
@@ -1513,26 +1729,19 @@ impl<'db> Specialization<'db> {
             }
         });
 
-        let original_tuple_inner = self.tuple_inner(db);
-        let tuple_inner = original_tuple_inner.map(|tuple| {
+        let tuple_inner = original.tuple_inner.map(|tuple| {
             tuple.apply_type_mapping_impl(db, type_mapping, TypeContext::default(), visitor)
         });
 
-        // Keep this check in sync with every field that can be transformed above.
-        let specialization_unchanged = matches!(&types, Cow::Borrowed(_))
-            && tuple_inner == original_tuple_inner
-            && new_materialization_kind == self.materialization_kind(db);
-        if specialization_unchanged {
-            self
-        } else {
-            Specialization::new(
-                db,
-                self.generic_context(db),
-                types,
-                new_materialization_kind,
-                tuple_inner,
-            )
+        // Tuple shape and materialization can change independently of the arguments.
+        if matches!(mapped, MappedArguments::Unchanged)
+            && tuple_inner == original.tuple_inner
+            && new_materialization_kind == original.materialization_kind
+        {
+            return self;
         }
+
+        original.with_mapped_arguments(db, mapped, new_materialization_kind, tuple_inner)
     }
 
     /// Applies an optional specialization to this specialization.
@@ -1601,8 +1810,9 @@ impl<'db> Specialization<'db> {
             return self;
         }
         let mut has_unsimplified_dynamic_typevar = false;
-        let types = self.map_types(db, |_, bound_typevar, vartype| {
-            let variance = specialization_variance(db, bound_typevar);
+        let types = self.map_types(db, |_, parameter, vartype| {
+            let bound_typevar = parameter.variable;
+            let variance = parameter.specialization_variance(db);
             // Recomputing the top materialization doubles the work at each covariant layer.
             let top_materialization =
                 LazyCell::new(|| vartype.materialize(db, MaterializationKind::Top, visitor));
@@ -1789,7 +1999,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let target_materialization_kind = target.materialization_kind(db);
 
         let types = itertools::izip!(
-            generic_context.variables(db),
+            generic_context.variables_inner(db).values(),
             source.types(db),
             target.types(db)
         );
@@ -1797,8 +2007,9 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         types.when_all(
             db,
             self.constraints,
-            |(bound_typevar, source_type, target_type)| {
-                let variance = specialization_variance(db, bound_typevar);
+            |(parameter, source_type, target_type)| {
+                let bound_typevar = parameter.variable;
+                let variance = parameter.specialization_variance(db);
 
                 // Subtyping/assignability of each type in the specialization depends on the variance
                 // of the corresponding typevar:
@@ -2073,58 +2284,6 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         target_type: Type<'db>,
         target_materialization: MaterializationKind,
     ) -> ConstraintSet<'db, 'c> {
-        // `tuple[Any, ...]` can materialize to a builtin tuple type of any length. Its top
-        // materialization, `tuple[object, ...]`, is correct. Our bottom materialization is
-        // incorrect: it becomes `tuple[()]`, which is not a subtype of every fixed-length
-        // tuple. The endpoint comparisons below therefore cannot establish
-        // `Box[tuple[int]] <: Top[Box[tuple[Any, ...]]]` for an invariant `Box`.
-        // Handle this unrestricted materialization family directly. Tuple subclasses do not
-        // qualify: `Box[MyTuple]` is not a materialization of `Box[tuple[Any, ...]]`.
-        // TODO: Correct bottom materialization for gradual tuple arity, including required prefixes
-        // and suffixes, and handle these materialization families in the general invariant comparison.
-        // Then remove this entire special-case block.
-        let tuple_spec = |ty: Type<'db>| {
-            // A TypeVarTuple may be stored as a bare type variable in an identity specialization.
-            let ty = if let Type::TypeVar(typevar) = ty
-                && typevar.is_typevartuple(db)
-            {
-                Type::tuple(TupleType::unpacked_typevartuple(db, self.env, typevar))
-            } else {
-                ty
-            };
-
-            ty.exact_tuple_instance_spec(db)
-        };
-
-        if let (Some(source_tuple), Some(target_tuple)) =
-            (tuple_spec(source_type), tuple_spec(target_type))
-        {
-            let is_unrestricted = |tuple: &TupleSpec<'db>| {
-                if let TupleSpec::Variable(tuple) = tuple
-                    && tuple.prefix_elements().is_empty()
-                    && tuple.suffix_elements().is_empty()
-                    && let VariableSegment::Homogeneous(element) = tuple.variable()
-                {
-                    // Follow element aliases, stopping at the first non-alias type. A non-dynamic
-                    // type or an alias cycle rules out this unrestricted materialization family.
-                    !any_over_type_expanding_aliases(db, self.env, element, |ty| {
-                        !matches!(ty, Type::TypeAlias(_) | Type::Dynamic(_))
-                    })
-                } else {
-                    false
-                }
-            };
-            // Top preserves family inclusion, Bottom reverses it, and Bottom-to-Top needs
-            // only an overlap, so either unrestricted family is enough in that case.
-            if (target_materialization == MaterializationKind::Top
-                && is_unrestricted(&target_tuple))
-                || (source_materialization == MaterializationKind::Bottom
-                    && is_unrestricted(&source_tuple))
-            {
-                return self.always();
-            }
-        }
-
         let source_top =
             source_type.materialize(db, MaterializationKind::Top, self.materialization_visitor);
         let source_bottom = source_type.materialize(
@@ -2178,12 +2337,20 @@ pub(super) fn specialization_variance<'db>(
     db: &'db dyn Db,
     bound_typevar: BoundTypeVarInstance<'db>,
 ) -> TypeVarVariance {
-    let variance = bound_typevar.variance(db);
-    if bound_typevar.is_paramspec(db) {
+    adjust_paramspec_variance(db, bound_typevar, bound_typevar.variance(db))
+}
+
+fn adjust_paramspec_variance<'db>(
+    db: &'db dyn Db,
+    bound_typevar: BoundTypeVarInstance<'db>,
+    variance: TypeVarVariance,
+) -> TypeVarVariance {
+    let flipped = variance.flip();
+    if variance != flipped && bound_typevar.is_paramspec(db) {
         // `ParamSpec` specializations are represented as callable-shaped values. Their relation
         // and materialization already use callable parameter contravariance, so flip the generic
         // variance here to avoid applying that direction twice.
-        variance.flip()
+        flipped
     } else {
         variance
     }
@@ -2220,13 +2387,15 @@ impl<'c, 'db> DisjointnessChecker<'_, 'c, 'db> {
                     let left_type = left_type.resolve_type_alias(db);
                     let right_type = right_type.resolve_type_alias(db);
 
-                    // Ordinary type variables with upper bounds can both specialize to `Never`,
-                    // even when those upper bounds are disjoint. A constrained variable instead
+                    // Type variables with upper bounds, including `Self`, can both specialize
+                    // to `Never`, even when their bounds are disjoint. A constrained variable
                     // has to select one of its declared alternatives.
                     let can_choose_never = |var: BoundTypeVarInstance<'db>| {
                         matches!(
                             var.kind(db),
-                            TypeVarKind::LegacyTypeVar | TypeVarKind::Pep695TypeVar
+                            TypeVarKind::LegacyTypeVar
+                                | TypeVarKind::Pep695TypeVar
+                                | TypeVarKind::TypingSelf { .. }
                         ) && !var.typevar(db).is_constrained(db)
                     };
                     if let (Type::TypeVar(left_var), Type::TypeVar(right_var)) =
@@ -2600,21 +2769,25 @@ impl<'db> HasIdentity<'db> for InferSpecialization<'db> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
-enum UnionInference<'db> {
-    Whole,
-    Filtered(Type<'db>, Type<'db>),
+enum InferenceStep<'db> {
+    /// The pair contributes no bounds. Argument validation still checks compatibility.
+    Skip,
+    /// Use the assignability relation between the original types.
+    Relate,
+    /// Infer structurally, possibly after filtering disjoint union members.
+    Structural(Type<'db>, Type<'db>),
 }
 
 /// Decide how to infer from these types without adding constraints to the caller's specialization.
 /// Overloads can share this decision even when they accumulate different constraints.
 #[expect(clippy::unnecessary_wraps, reason = "Salsa returns None during cycles")]
-fn union_inference<'db>(
+fn inference_step<'db>(
     db: &'db dyn Db,
     env: &ProgramEnvironment<'db>,
     generic_context: GenericContext<'db>,
     formal: Type<'db>,
     actual: Type<'db>,
-) -> UnionInference<'db> {
+) -> InferenceStep<'db> {
     #[salsa::tracked(returns(copy), cycle_result=|_, _, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
     fn cached_union_inference<'db>(
         db: &'db dyn Db,
@@ -2622,7 +2795,7 @@ fn union_inference<'db>(
         generic_context: GenericContext<'db>,
         formal: Type<'db>,
         actual: Type<'db>,
-    ) -> Option<UnionInference<'db>> {
+    ) -> Option<InferenceStep<'db>> {
         let env = ProgramEnvironment::from_program(program);
         Some(compute(db, &env, generic_context, formal, actual))
     }
@@ -2633,22 +2806,22 @@ fn union_inference<'db>(
         generic_context: GenericContext<'db>,
         formal: Type<'db>,
         actual: Type<'db>,
-    ) -> UnionInference<'db> {
+    ) -> InferenceStep<'db> {
         let inferable = generic_context.inferable_typevars(db);
         // Keep alternative matches in one constraint set until all arguments have contributed
         // their evidence. Filtering either union first can discard an obligation or apply a
         // variable's bound to an argument member that matches a different formal member.
-        // Variadic unions retain their existing inference path, as does direct gradual evidence:
+        // TypeVarTuple retains its existing inference path, as does direct gradual evidence:
         // `Any <= T | None` is unconditional and would lose the mapping `T = Any`.
         // Recursive aliases retain their unfolding path, which collects leaf evidence for
         // variables in types such as `Tree[T] = T | tuple[Tree[T]]`.
         if formal.resolve_type_alias(db).is_union()
             && !inferable
                 .iter(db)
-                .any(|typevar| typevar.is_paramspec(db) || typevar.is_typevartuple(db))
+                .any(|typevar| typevar.is_typevartuple(db))
             && !SpecializationBuilder::requires_memberwise_union_inference(db, env, formal, actual)
         {
-            return UnionInference::Whole;
+            return InferenceStep::Relate;
         }
 
         // Remove the union elements from `actual` that are not related to `formal`, and vice
@@ -2685,7 +2858,30 @@ fn union_inference<'db>(
                 .is_always_satisfied(db, env, inferable)
         });
 
-        UnionInference::Filtered(formal, actual)
+        InferenceStep::Structural(formal, actual)
+    }
+
+    match (formal, actual) {
+        (Type::Dynamic(_), Type::NominalInstance(_) | Type::LiteralValue(_) | Type::Dynamic(_)) => {
+            return InferenceStep::Skip;
+        }
+        // Nominal inference matches tuple elements or the formal class's type arguments.
+        // Even a non-generic subclass of tuple can have a tuple shape. A literal
+        // would retry this same step with its fallback instance.
+        (Type::NominalInstance(instance), Type::NominalInstance(_) | Type::LiteralValue(_))
+            if !instance.is_definition_generic(db)
+                && instance.tuple_spec(db, env).is_none()
+                && actual.as_literal_value().is_none_or(|literal| {
+                    literal.fallback_instance(db, env).is_nominal_instance()
+                }) =>
+        {
+            return InferenceStep::Skip;
+        }
+        _ => {}
+    }
+
+    if !formal.resolve_type_alias(db).is_union() && !actual.resolve_type_alias(db).is_union() {
+        return InferenceStep::Structural(formal, actual);
     }
 
     // Recompute against the current provisional types while resolving a cycle.
@@ -3040,12 +3236,12 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             .generic_context
             .variables_inner(db)
             .iter()
-            .map(|(identity, variable)| {
+            .map(|(identity, parameter)| {
                 inference
                     .merged_types
                     .get(identity)
                     .copied()
-                    .or_else(|| choose(*variable, None))
+                    .or_else(|| choose(parameter.variable, None))
             });
         self.generic_context.specialize_recursive(db, types)
     }
@@ -3329,17 +3525,12 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             Ok(SolutionProjection::Constrained(inference)) => inference,
         };
 
-        // Sequent-map transitivity can add relationships between inferable typevars to path
-        // bounds. Those relationships are important while solving, but should not become recursive
-        // specialization outputs when concrete bounds are available. (This is tested in "Generic
-        // callable chains" in the call/function.md mdtest.)
-        //
-        // TODO: This is a solution-level projection. A more principled version would live in the
-        // constraint-set solution extraction layer, taking an explicit domain of typevars to solve
-        // for and existentially quantifying away the other typevars in that domain.
-        for (identity, variable) in generic_context.variables_inner(db) {
+        // Merging paths can introduce a symbolic alternative even when no individual path
+        // needs cleanup. For example, one path can give T = U and another T = int.
+        for (identity, parameter) in generic_context.variables_inner(db) {
             if let Some(ty) = inference.merged_types.get_mut(identity) {
-                *ty = self.remove_inferable_typevar_artifacts_from_solution(*variable, *ty);
+                *ty =
+                    self.remove_inferable_typevar_artifacts_from_solution(parameter.variable, *ty);
             }
         }
 
@@ -3367,20 +3558,10 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         let complete = matches!(solutions, SolutionPaths::Complete(_));
         let single = complete && solutions.as_slice().len() == 1;
 
-        // The compatibility projection must be cleaned after merging, independently of these
-        // alternatives: a bare `U` survives on one path, but is removed from a merged `U | int`.
         let mut paths = Vec::with_capacity(solutions.as_slice().len());
         for mut path in solutions.into_vec() {
-            path.solved_typevars.retain_mut(|binding| {
-                if !generic_context.contains(db, binding.bound_typevar.identity(db)) {
-                    return false;
-                }
-                binding.solution = self.remove_inferable_typevar_artifacts_from_solution(
-                    binding.bound_typevar,
-                    binding.solution,
-                );
-                true
-            });
+            path.solved_typevars
+                .retain(|binding| generic_context.contains(db, binding.bound_typevar.identity(db)));
             let resolved = resolve_solution(db, self.env, self.inferable, &path.solved_typevars);
             let path_types: FxHashMap<_, _> = path
                 .solved_typevars
@@ -3511,7 +3692,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
 
     /// Remove inferable type variables introduced by transitivity within the target's binding
     /// context while preserving intentional relationships to other generic contexts.
-    pub(crate) fn remove_inferable_typevar_artifacts_from_solution(
+    fn remove_inferable_typevar_artifacts_from_solution(
         &self,
         target: BoundTypeVarInstance<'db>,
         ty: Type<'db>,
@@ -3564,7 +3745,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         generic_context
             .variables_inner(db)
             .iter()
-            .filter_map(|(identity, variable)| {
+            .filter_map(|(identity, GenericParameter { variable, .. })| {
                 let mapped_ty = types
                     .get_mut(identity)
                     .map(|accumulator| accumulator.get_or_build(db, self.env));
@@ -3602,7 +3783,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         let db = self.db;
         // Check every binding against the original map so recovery is independent of iteration order.
         let mut replacements = Vec::new();
-        for (&identity, variable) in self.generic_context.variables_inner(db) {
+        for (&identity, parameter) in self.generic_context.variables_inner(db) {
             let Some(&ty) = types.get(&identity) else {
                 continue;
             };
@@ -3616,7 +3797,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             {
                 retained
             } else {
-                variable.unknown_value(db, self.env)
+                parameter.variable.unknown_value(db, self.env)
             };
             replacements.push((identity, replacement));
         }
@@ -3631,7 +3812,9 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         generic_context
             .variables_inner(db)
             .iter()
-            .map(|(&identity, variable)| (identity, variable.unknown_value(db, self.env)))
+            .map(|(&identity, parameter)| {
+                (identity, parameter.variable.unknown_value(db, self.env))
+            })
             .collect()
     }
 
@@ -3679,7 +3862,9 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                             .union(db, self.env, &new_tuple)
                             .build();
                         *accumulator = UnionAccumulator::new(Type::tuple(TupleType::new(
-                            db, self.env, &unioned,
+                            db,
+                            self.env.program(db),
+                            unioned,
                         )));
                     }
                     _ => {
@@ -3753,15 +3938,14 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
     /// Solves one relation without recording it or changing the legacy type mappings.
     fn analyze_constraint_set(&self, set: ConstraintSet<'db, 'c>) -> ConstraintSetAnalysis<'db> {
         let db = self.db;
+        let preliminary_solver = CandidateSolutions::preliminary_solver(db, self.env);
         let solutions = set.solutions_with(
             db,
             self.env,
             self.inferable,
             SolutionBudget::default(),
             ReportDiagnostics::Yes,
-            |_variance, path_bound| {
-                CandidateSolutions::preliminary_solve(db, self.env, self.constraints, path_bound)
-            },
+            |_variance, path_bound| preliminary_solver(path_bound),
         );
 
         match solutions {
@@ -3796,11 +3980,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
 
         for solution in solutions.as_slice() {
             for binding in &solution.solved_typevars {
-                let solution = self.remove_inferable_typevar_artifacts_from_solution(
-                    binding.bound_typevar,
-                    binding.solution,
-                );
-                self.insert_hash_map_type_mapping(binding.bound_typevar, solution);
+                self.insert_hash_map_type_mapping(binding.bound_typevar, binding.solution);
             }
         }
     }
@@ -3858,6 +4038,11 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
             self.types = LegacyTypeMappings::BudgetExceeded;
         }
         result.ok()
+    }
+
+    /// Has the conjunction of the constraints collected so far reduced to `never`?
+    pub(super) fn is_trivially_never_satisfied(&self) -> bool {
+        self.pending.is_trivially_never_satisfied()
     }
 
     pub(super) fn record_return_context(
@@ -4435,18 +4620,12 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
         // possible when adding any new heuristics here. See the `Callable` clause below for an
         // example.
 
-        let (formal, actual) = if formal.resolve_type_alias(db).is_union()
-            || actual.resolve_type_alias(db).is_union()
-        {
-            match union_inference(db, self.env, self.generic_context, formal, actual) {
-                UnionInference::Whole => {
-                    return self.infer_relation(formal, actual, polarity);
-                }
-                UnionInference::Filtered(formal, actual) => (formal, actual),
-            }
-        } else {
-            (formal, actual)
-        };
+        let (formal, actual) =
+            match inference_step(db, self.env, self.generic_context, formal, actual) {
+                InferenceStep::Skip => return Ok(()),
+                InferenceStep::Relate => return self.infer_relation(formal, actual, polarity),
+                InferenceStep::Structural(formal, actual) => (formal, actual),
+            };
 
         // Parameter-list inference extracts the actual signature's shape, including a
         // Concatenate tail. Argument validation separately checks the enclosing variance.
@@ -4535,7 +4714,7 @@ impl<'db, 'c> SpecializationBuilder<'db, 'c> {
                 }
             }
 
-            // Compatibility inference for variadics, recursive aliases, and gradual union evidence.
+            // Compatibility inference for TypeVarTuple, recursive aliases, and gradual union evidence.
             // Other unions use the complete relation above, before either disjointness filter.
             // TODO: Remove these heuristics once the solver handles the remaining inference cases.
             (Type::Union(formal_union), Type::Union(actual_union)) => {

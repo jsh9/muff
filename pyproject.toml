@@ -4,9 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "muff"
-version = "0.17.6"
+version = "0.17.8"
 description = "An extremely fast Python linter and code formatter, written in Rust."
-authors = [{ name = "Astral Software Inc.", email = "hey@astral.sh" }]
+authors = [
+    { name = "Astral Software Inc." },
+    { name = "OpenAI" },
+    { email = "hey@astral.sh" },
+]
 readme = "README.md"
 requires-python = ">=3.7"
 license = "MIT"
@@ -66,7 +70,7 @@ dev = [
     "astral-dev-toolchain-cargo-nextest>=0.9.143",
     "astral-dev-toolchain-cargo-shear>=1.13.4",
     "astral-dev-toolchain-hyperfine>=2.0.0",
-    "prek==0.5.7",
+    "prek==0.5.11",
 ]
 jaq = [
     "astral-dev-toolchain-jaq>=3.1.1",
@@ -95,12 +99,15 @@ typeshed-formatting = [
 [tool.uv]
 no-build = true
 require-build-hashes = true
+# Exercise all uv preview features in our development workflows, including PEP 723 scripts.
+#
 # By default, uv records all `exclude-newer-package` exemptions in the lockfile for
 # every script in the repo, even when the corresponding package is not in the
-# lockfile for that script. This preview feature omits those entries, so changes
-# to unrelated exemptions don't cause script lockfiles to be updated when refreshed.
+# lockfile for that script. The `missing-exclude-newer-package-lock` preview feature
+# omits those entries, so changes to unrelated exemptions don't cause script
+# lockfiles to be updated when refreshed.
 # https://docs.astral.sh/uv/concepts/preview/#missing-exclude-newer-package-lock
-preview-features = ["build-dependency-hashes", "missing-exclude-newer-package-lock"]
+preview-features = true
 # The `missing-exclude-newer-package-lock` preview feature requires uv 0.12.10 or later.
 # Before uv 0.12.10, adding an unrelated `exclude-newer-package` exemption could
 # also cause uv to update a script's lockfile the next time the script was run,
@@ -251,6 +258,10 @@ docstring-adder = { git = "https://github.com/astral-sh/docstring-adder.git" }
 ecosystem-analyzer = { git = "https://github.com/astral-sh/ecosystem-analyzer" }
 
 [tool.ruff]
+# Enable script metadata and lint preview while keeping formatting and analysis stable.
+preview = true
+format.preview = false
+analyze.preview = false
 target-version = "py38"
 extend-exclude = [
     "crates/ty_vendored/vendor/",
@@ -262,7 +273,6 @@ extend-exclude = [
 ]
 
 [tool.ruff.lint]
-preview = true
 select = [
     # Categories
     "correctness",
@@ -289,8 +299,8 @@ select = [
 
     # F # pyflakes
     "forward-annotation-syntax-error",
-    "undefined-local-with-import-star",
-    "undefined-local-with-import-star-usage",
+    "star-import",
+    "possibly-undefined-name-with-star-import",
 
     # B # bugbear
     "batched-without-explicit-strict",
@@ -298,7 +308,7 @@ select = [
     "map-without-explicit-strict",
     "no-explicit-stacklevel",
     "raise-without-from-inside-except",
-    "re-sub-positional-args",
+    "re-sub-positional-arguments",
     "unused-loop-control-variable",
     "zip-without-explicit-strict",
 
@@ -309,8 +319,8 @@ select = [
     "compare-with-tuple",
     "dict-get-with-none-default",
     "if-else-block-instead-of-dict-lookup",
-    "if-else-block-instead-of-if-exp",
-    "if-expr-with-twisted-arms",
+    "if-else-assignment-to-same-variable",
+    "if-expr-with-negated-else-as-condition",
     "suppressible-exception",
     "uncapitalized-environment-variables",
     "yoda-conditions",
@@ -319,7 +329,7 @@ select = [
     "missing-required-import",
 
     # UP # pyupgrade
-    "convert-typed-dict-functional-to-class",
+    "functional-typed-dict",
     "redundant-open-modes",
 
     # PGH # pygrep-hooks
@@ -327,13 +337,13 @@ select = [
     "blanket-type-ignore",
 
     # PYI # flake8-pyi
-    "argument-default-in-stub",
+    "complex-default-for-unannotated-parameter-in-stub",
     "collections-named-tuple",
     "docstring-in-stub",
-    "numeric-literal-too-long",
-    "redundant-literal-union",
-    "string-or-bytes-too-long",
-    "typed-argument-default-in-stub",
+    "numeric-literal-too-long-in-stub",
+    "literal-union-with-supertype",
+    "string-or-bytes-too-long-in-stub",
+    "complex-default-for-annotated-parameter-in-stub",
     "unsupported-method-call-on-all",
 
     # RUF
@@ -345,7 +355,7 @@ select = [
     "incorrectly-parenthesized-tuple-in-subscript",
     "non-empty-init-module",
     "noqa-comments",
-    "parenthesize-chained-operators",
+    "unclear-boolean-precedence",
     "rule-codes-in-selectors",
     "unnecessary-assign-before-yield",
     "unraw-re-pattern",
@@ -357,12 +367,6 @@ select = [
 ]
 
 ignore = [
-    # only relevant if you run a script with `python -0`,
-    # which seems unlikely for any of the scripts in this repo
-    "assert-false",
-    # Leave it to the formatter to split long lines and
-    # the judgement of all of us.
-    "line-too-long",
     # This is often more readable in our scripts.
     "repeated-append",
 ]
@@ -381,9 +385,7 @@ required-imports = ["from __future__ import annotations"]
 combine-as-imports = true
 
 [tool.ruff.per-file-target-version]
-"crates/ty_python_semantic/mdtest.py" = "py310"
 "crates/ty_vendored/ty_extensions/*.pyi" = "py312"
-"scripts/*.py" = "py312"
 
 [tool.ty.project-manager]
 script = "uv"
@@ -400,6 +402,7 @@ include = [
 return-type-inference = "always"
 
 [tool.ty.overrides.rules]
+non-exhaustive-match = "warn"
 truthiness-test-of-none-union = "warn"
 blanket-ignore-comment = "warn"
 missing-type-argument = "warn"

@@ -15,9 +15,10 @@ use crate::types::{
 use compact_str::ToCompactString;
 use ruff_db::diagnostic::{Annotation, Span};
 use ruff_db::parsed::parsed_module;
+use ruff_db::source::source_text;
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::token::TokenKind;
+use ruff_python_trivia::first_non_trivia_token;
 use ruff_text_size::{Ranged, TextRange};
 use std::borrow::Cow;
 use ty_module_resolver::{SearchPath, file_to_module};
@@ -70,13 +71,13 @@ fn async_generator_stub_declaration<'db>(
     if !node.is_async || !function_has_stub_body(node) {
         return None;
     }
-    // Start at `async`, excluding any decorators from the declaration's range.
-    let start = module
-        .tokens()
-        .in_range(TextRange::new(node.start(), node.name.start()))
-        .iter()
-        .rfind(|token| token.kind() == TokenKind::Async)?
-        .start();
+    // The function starts at `async` unless it has decorators. Skip the trivia after
+    // the last decorator without requesting the entire token stream of an imported stub.
+    let start = if let Some(decorator) = node.decorator_list.last() {
+        first_non_trivia_token(decorator.end(), &source_text(db, definition.file(db)))?.start()
+    } else {
+        node.start()
+    };
     let end = node
         .returns
         .as_ref()
@@ -298,14 +299,11 @@ impl<'db> Type<'db> {
                     }
                     _ => None,
                 },
-                Type::Never => {
-                    // The dunder logic below would have us return `tuple[Never, ...]`, which eagerly
-                    // simplifies to `tuple[()]`. That will will cause us to emit false positives if we
-                    // index into the tuple. Using `tuple[Unknown, ...]` avoids these false positives.
-                    // TODO: Consider removing this special case, and instead hide the indexing
-                    // diagnostic in unreachable code.
-                    Some(Cow::Owned(TupleSpec::homogeneous(Type::unknown())))
-                }
+                // For `xs: Never`, `tuple(xs)` never returns. The fallback below would
+                // turn the `Never` element type into `tuple[()]` and incorrectly flag
+                // `tuple(xs)[0]` as out of bounds. Unlike `tuple[Never, ...]`, the bottom
+                // tuple type is also a subtype of every fixed-length tuple type.
+                Type::Never => Some(Cow::Owned(TupleSpec::bottom())),
                 Type::TypeAlias(alias) => non_async_special_case(db, env, alias.value_type(db)),
                 Type::Recursive(recursive) => {
                     non_async_special_case(db, env, recursive.unfold(db, env).into_unfolded()?)
@@ -525,7 +523,14 @@ impl<'db> Type<'db> {
             Some(element) => element,
             None => self.try_iteration_element_type(db, env)?,
         };
-        Ok(Cow::Owned(TupleSpec::homogeneous(element)))
+        // An iterator whose `__next__` returns `Never` cannot yield any elements. For example,
+        // `tuple(xs)` is empty when `xs` is a `list[Never]`. Tuple inputs already supplied
+        // their own shape above, including any variable-length segment of `Never`.
+        Ok(Cow::Owned(if matches!(element, Type::Never) {
+            TupleSpec::heterogeneous([])
+        } else {
+            TupleSpec::homogeneous(element)
+        }))
     }
 
     /// Resolve synchronous iteration, including the fallback to `__getitem__`.

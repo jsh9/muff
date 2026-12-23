@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 
 use itertools::{Either, Itertools};
 use ruff_db::parsed::parsed_module;
-use ruff_python_ast::name::Name;
+use ruff_python_ast::{TypeParamKind, name::Name};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
@@ -321,7 +321,8 @@ impl<'db> TypeVarInstance<'db> {
         self.identity(db).name(db)
     }
 
-    pub(crate) fn definition(self, db: &'db dyn Db) -> Option<Definition<'db>> {
+    /// Returns the definition that introduced this type variable, or `None` if ty synthesized it.
+    pub fn definition(self, db: &'db dyn Db) -> Option<Definition<'db>> {
         self.identity(db).definition(db)
     }
 
@@ -663,9 +664,8 @@ impl<'db> TypeVarInstance<'db> {
         let module = parsed_module(db, python_file).load(db);
         let ty = match definition.kind(db) {
             // PEP 695 typevar
-            DefinitionKind::TypeVar(typevar) => {
-                let typevar_node = typevar.node(&module);
-                definition_expression_type(db, definition, typevar_node.bound.as_ref()?)
+            DefinitionKind::TypeParam(param) => {
+                definition_expression_type(db, definition, param.node(&module).bound()?)
             }
             // legacy typevar
             DefinitionKind::Assignment(assignment) => {
@@ -705,10 +705,9 @@ impl<'db> TypeVarInstance<'db> {
         let module = parsed_module(db, python_file).load(db);
         let constraints = match definition.kind(db) {
             // PEP 695 typevar
-            DefinitionKind::TypeVar(typevar) => {
-                let typevar_node = typevar.node(&module);
+            DefinitionKind::TypeParam(param) => {
                 let bound =
-                    definition_expression_type(db, definition, typevar_node.bound.as_ref()?);
+                    definition_expression_type(db, definition, param.node(&module).bound()?);
                 if let Some(tuple) = bound.tuple_instance_spec(db, &env)
                     && let Tuple::Fixed(tuple) = tuple.into_owned()
                 {
@@ -788,7 +787,8 @@ impl<'db> TypeVarInstance<'db> {
                     | DynamicType::UnspecializedTypeVar
                     | DynamicType::UnknownLambdaParameter
                     | DynamicType::InvalidConcatenateUnknown
-                    | DynamicType::AmbiguousOverload => Parameters::unknown(),
+                    | DynamicType::AmbiguousOverload
+                    | DynamicType::Widened(_) => Parameters::unknown(),
                 },
                 Type::Divergent(_) => Parameters::unknown(),
                 Type::TypeVar(typevar) if typevar.is_paramspec(db) => {
@@ -809,10 +809,14 @@ impl<'db> TypeVarInstance<'db> {
         let python_file = program_file.python_file(db);
         let module = parsed_module(db, python_file).load(db);
         let ty = match definition.kind(db) {
-            // PEP 695 typevar
-            DefinitionKind::TypeVar(typevar) => {
-                let typevar_node = typevar.node(&module);
-                definition_expression_type(db, definition, typevar_node.default.as_ref()?)
+            // PEP 695 type parameter
+            DefinitionKind::TypeParam(param) => {
+                let param = param.node(&module);
+                let default_type = definition_expression_type(db, definition, param.default()?);
+                match param.kind {
+                    TypeParamKind::ParamSpec => convert_type_to_paramspec_value(db, default_type),
+                    TypeParamKind::TypeVar | TypeParamKind::TypeVarTuple => default_type,
+                }
             }
             // legacy typevar / ParamSpec
             DefinitionKind::Assignment(assignment) => {
@@ -829,18 +833,6 @@ impl<'db> TypeVarInstance<'db> {
                 } else {
                     default_type
                 }
-            }
-            // PEP 695 ParamSpec
-            DefinitionKind::ParamSpec(paramspec) => {
-                let paramspec_node = paramspec.node(&module);
-                let default_ty =
-                    definition_expression_type(db, definition, paramspec_node.default.as_ref()?);
-                convert_type_to_paramspec_value(db, default_ty)
-            }
-            // PEP 695 TypeVarTuple
-            DefinitionKind::TypeVarTuple(typevartuple) => {
-                let typevartuple_node = typevartuple.node(&module);
-                definition_expression_type(db, definition, typevartuple_node.default.as_ref()?)
             }
             _ => return None,
         };
@@ -1003,7 +995,7 @@ impl<'db> TypeVarNonceGenerator<'db> {
             let file = scope.program_file(db);
             definition.program_file(db) == file
                 && contexts.all(|other| other == first)
-                && enclosing_binding_contexts(semantic_index(db, file), scope.file_scope_id(db))
+                && enclosing_binding_contexts(db, semantic_index(db, file), scope.file_scope_id(db))
                     .any(|enclosing| enclosing == first)
         });
         matches_enclosing || !self.seen.borrow_mut().insert(generic_context)
@@ -1310,7 +1302,7 @@ impl<'db> BoundTypeVarInstance<'db> {
     /// Returns whether two bound typevars represent the same occurrence, regardless of e.g.
     /// differences in their bounds or constraints due to materialization.
     pub(crate) fn is_same_typevar_as(self, db: &'db dyn Db, other: Self) -> bool {
-        self.identity(db) == other.identity(db)
+        self == other || self.identity(db) == other.identity(db)
     }
 
     /// Create a new PEP 695 type variable that can be used in signatures
@@ -1477,11 +1469,25 @@ impl<'db> BoundTypeVarInstance<'db> {
                 && specialization.specialize_self_domain()
                 && let Some(specialization) = specialization.as_specialization(db)
             {
-                Type::TypeVar(self.apply_specialization_to_bound_or_constraints(
+                // Bound specialization always starts a separate traversal using only the
+                // enclosing environment, so its result is independent of the mapping mode.
+                if let Some(cached) = visitor.specialized_self.get()
+                    && cached.original == self
+                    && cached.specialization == specialization
+                {
+                    return Type::TypeVar(cached.result);
+                }
+                let result = self.apply_specialization_to_bound_or_constraints(
                     db,
                     specialization,
                     visitor.env,
-                ))
+                );
+                visitor.specialized_self.set(Some(super::SpecializedSelf {
+                    original: self,
+                    specialization,
+                    result,
+                }));
+                Type::TypeVar(result)
             } else {
                 Type::TypeVar(self)
             }
@@ -1565,7 +1571,8 @@ impl<'db> BoundTypeVarInstance<'db> {
             | TypeMapping::EagerExpansion
             | TypeMapping::GeneralizeLocalTypes(_)
             | TypeMapping::RescopeReturnCallables(_)
-            | TypeMapping::ApplyRecursiveSubstitution(_) => Type::TypeVar(self),
+            | TypeMapping::ApplyRecursiveSubstitution(_)
+            | TypeMapping::WidenRecursiveInference(_) => Type::TypeVar(self),
             TypeMapping::Materialize(materialization_kind) => {
                 if visitor.materialize_typevar_bounds_and_defaults {
                     Type::TypeVar(self.materialize_impl(db, *materialization_kind, visitor))
@@ -1774,6 +1781,16 @@ pub enum TypeVarKind<'db> {
     Pep613Alias,
 }
 
+impl From<TypeParamKind> for TypeVarKind<'_> {
+    fn from(kind: TypeParamKind) -> Self {
+        match kind {
+            TypeParamKind::TypeVar => Self::Pep695TypeVar,
+            TypeParamKind::ParamSpec => Self::Pep695ParamSpec,
+            TypeParamKind::TypeVarTuple => Self::Pep695TypeVarTuple,
+        }
+    }
+}
+
 impl TypeVarKind<'_> {
     pub(super) const fn is_pep695(self) -> bool {
         match self {
@@ -1786,11 +1803,11 @@ impl TypeVarKind<'_> {
         }
     }
 
-    pub(super) const fn is_paramspec(self) -> bool {
+    const fn is_paramspec(self) -> bool {
         matches!(self, Self::LegacyParamSpec | Self::Pep695ParamSpec)
     }
 
-    pub(super) const fn is_typevartuple(self) -> bool {
+    const fn is_typevartuple(self) -> bool {
         matches!(self, Self::LegacyTypeVarTuple | Self::Pep695TypeVarTuple)
     }
 }

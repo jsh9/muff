@@ -7,14 +7,18 @@ use crate::lint::{LintSource, RuleSelection};
 use crate::place::symbol;
 use crate::place::{ConsideredDefinitions, Place, PlaceAndQualifiers};
 use crate::types::{KnownClass, KnownInstanceType, TypeAndQualifiers, check_types};
+use crate::{FixAllResult, fix_all_diagnostics};
 use ruff_db::Db as _;
+use ruff_db::cancellation::CancellationTokenSource;
 use ruff_db::diagnostic::{Diagnostic, DiagnosticId, Severity};
 use ruff_db::files::{File, system_path_to_file};
+use ruff_db::source::source_text;
 use ruff_db::system::DbWithWritableSystem as _;
 use ruff_db::testing::{
     assert_function_query_was_not_run, assert_function_query_was_not_run_by_name,
     assert_function_query_was_run, find_will_execute_event_by_name,
 };
+use ruff_diagnostics::Applicability;
 use ruff_python_ast::PythonVersion;
 use salsa::Database as _;
 use salsa::plumbing::AsId;
@@ -312,9 +316,9 @@ fn compact_definition_types_omit_owner() -> anyhow::Result<()> {
     let first_assignment = module.syntax().body[0].as_assign_stmt().unwrap();
     let second_assignment = module.syntax().body[1].as_assign_stmt().unwrap();
     let first = semantic_index(&db, program_file(&db, file))
-        .expect_single_definition(first_assignment.targets[0].as_name_expr().unwrap());
+        .expect_single_definition(&db, first_assignment.targets[0].as_name_expr().unwrap());
     let second = semantic_index(&db, program_file(&db, file))
-        .expect_single_definition(second_assignment.targets[0].as_name_expr().unwrap());
+        .expect_single_definition(&db, second_assignment.targets[0].as_name_expr().unwrap());
 
     let owner_type = Type::unknown();
     let owner = DefinitionTypes::from_parts(first, vec![(first, owner_type)], vec![]);
@@ -360,6 +364,48 @@ fn not_literal_string() -> anyhow::Result<()> {
         ],
     );
 
+    Ok(())
+}
+
+/// Fixing a mismatched `TypeVar` name clears the diagnostic in one edit even when both
+/// the original and replacement literals are long enough to infer `LiteralString`. Since that
+/// type doesn't encode the exact string, ty infers `str` for the type variable's `__name__`.
+#[test]
+fn fix_mismatched_typevar_name_above_literal_size_limit() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    let target = "T".repeat(TypeInferenceBuilder::MAX_STRING_LITERAL_SIZE + 1);
+    let wrong_name = format!("{target}_");
+    let source = format!(
+        r#"from typing import TypeVar
+{target} = TypeVar("{wrong_name}")"#
+    );
+    db.write_file("src/main.py", &source)?;
+    let file = system_path_to_file(&db, "src/main.py")?;
+    let diagnostics = db.check_file(file);
+    assert_matches!(
+        diagnostics.as_slice(),
+        [diagnostic] if diagnostic.id().is_lint_named("mismatched-typevar-name")
+    );
+
+    let result = fix_all_diagnostics(
+        &mut db,
+        diagnostics,
+        Applicability::Safe,
+        &CancellationTokenSource::new().token(),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(result, FixAllResult::Fixed { count: 1, errors } if errors.is_empty()));
+    assert_eq!(
+        &*source_text(&db, file),
+        source.replace(&wrong_name, &target)
+    );
+    assert_matches!(db.check_file(file).as_slice(), []);
+
+    let env = db.program_environment();
+    let typevar = global_symbol(&db, file, &target).place.expect_type();
+    let name_ty = typevar.member(&db, &env, "__name__").place.expect_type();
+    assert_eq!(name_ty, KnownClass::Str.to_instance(&db, &env));
     Ok(())
 }
 
@@ -422,6 +468,9 @@ fn concatenated_bytes_literal_size_limit() -> anyhow::Result<()> {
             assert_type(len(value), Literal[{limit}])
             value += b"x"
             assert_type(value, bytes)
+
+            def concatenate(left: Literal[b"{prefix}", b"a"], right: Literal[b"xx", b"y"]):
+                assert_type(left + right, bytes)
             "#,
         prefix = "x".repeat(limit - 1),
     );
@@ -437,10 +486,13 @@ fn truncated_string_literals_become_literal_string() -> anyhow::Result<()> {
     let mut db = setup_db();
     let content = format!(
         r#"
-            from typing_extensions import LiteralString, assert_type
+            from typing_extensions import Literal, LiteralString, assert_type
 
             assert_type("{y}", LiteralString)
             assert_type("a" + "{z}", LiteralString)
+
+            def concatenate(left: Literal["{z}", "a"], right: Literal["x", "y"]):
+                assert_type(left + right, LiteralString)
             "#,
         y = "a".repeat(TypeInferenceBuilder::MAX_STRING_LITERAL_SIZE + 1),
         z = "a".repeat(TypeInferenceBuilder::MAX_STRING_LITERAL_SIZE),
@@ -473,6 +525,8 @@ fn adding_string_literals_and_literal_string() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Check that ty resolves each PEP 695 type parameter in `f` to a `TypeVar` object with
+// the declared bound, constraints, and default.
 #[test]
 fn pep695_type_params() {
     let mut db = setup_db();
@@ -492,12 +546,14 @@ fn pep695_type_params() {
 
     let env = db.program_environment();
     let check_typevar = |var: &'static str,
-                         display: &'static str,
                          upper_bound: Option<&'static str>,
                          constraints: Option<&[&'static str]>,
                          default: Option<&'static str>| {
         let var_ty = get_symbol(&db, "src/a.py", &["f"], var).expect_type();
-        assert_eq!(var_ty.display(&db, &env).to_string(), display);
+        assert_eq!(
+            var_ty.display(&db, &env).to_string(),
+            format!("<TypeVar instance '{var}'>")
+        );
 
         let expected_name_ty = format!(r#"Literal["{var}"]"#);
         let name_ty = var_ty.member(&db, &env, "__name__").place.expect_type();
@@ -531,14 +587,14 @@ fn pep695_type_params() {
         );
     };
 
-    check_typevar("T", "TypeVar", None, None, None);
-    check_typevar("U", "TypeVar", Some("A"), None, None);
-    check_typevar("V", "TypeVar", None, Some(&["A", "B"]), None);
-    check_typevar("W", "TypeVar", None, None, Some("A"));
-    check_typevar("X", "TypeVar", Some("A"), None, Some("A1"));
+    check_typevar("T", None, None, None);
+    check_typevar("U", Some("A"), None, None);
+    check_typevar("V", None, Some(&["A", "B"]), None);
+    check_typevar("W", None, None, Some("A"));
+    check_typevar("X", Some("A"), None, Some("A1"));
 
     // a typevar with less than two constraints is treated as unconstrained
-    check_typevar("Y", "TypeVar", None, None, None);
+    check_typevar("Y", None, None, None);
 }
 
 #[test]
@@ -628,6 +684,59 @@ fn loop_variable_types_are_independent_of_file_order() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reading an attribute through an alias for `self` can make the inferred property
+/// type depend on which side of a circular import is checked first.
+#[test]
+fn aliased_receiver_type_is_independent_of_file_order() -> anyhow::Result<()> {
+    for order in [["src/c.py", "src/a.py"], ["src/a.py", "src/c.py"]] {
+        let mut db = TestDbBuilder::new()
+            .with_python_version(PythonVersion::PY314)
+            .build()?;
+        db.write_dedented(
+            "src/a.py",
+            "
+            from typing import TYPE_CHECKING, assert_type
+            from c import C
+
+            class A[T](C[T]): pass
+
+            if TYPE_CHECKING:
+                x: A[str] = A[str]()
+                assert_type(x.two, A[str])
+            ",
+        )?;
+        db.write_dedented(
+            "src/c.py",
+            "
+            from __future__ import annotations
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                from a import A
+
+            class C[T]:
+                def set_v(self, arg: A[T]) -> None:
+                    self.v = arg
+
+                @property
+                def two(self) -> A[T]:
+                    return self.one
+
+                @property
+                def one(self) -> A[T]:
+                    me = self
+                    return me.v
+            ",
+        )?;
+
+        for file in order {
+            assert_file_diagnostics(&db, file, &[]);
+        }
+    }
+
+    Ok(())
+}
+
 #[test]
 fn loop_predicate_tracks_changes_to_bool_method() -> anyhow::Result<()> {
     let mut db = setup_db();
@@ -662,6 +771,189 @@ fn loop_predicate_tracks_changes_to_bool_method() -> anyhow::Result<()> {
         )?;
         assert_revealed_type(&db, "/src/main.py", expected);
     }
+    Ok(())
+}
+
+#[test]
+fn loop_with_growing_union_of_classes() -> anyhow::Result<()> {
+    // Each iteration discovers one more class without adding any constructor nesting.
+    let mut source = String::from("from typing import reveal_type\n");
+    for index in 0..206 {
+        let next = (index + 1).min(205);
+        writeln!(source, "class C{index}:\n    next: C{next}")?;
+    }
+    source.push_str(
+        r#"
+def run(more: bool):
+    item = C0()
+    while more:
+        item = item.next
+    reveal_type(item)
+"#,
+    );
+    let db = TestDbBuilder::new()
+        .with_python_version(PythonVersion::PY314)
+        .with_file("src/chain.py", &source)
+        .build()?;
+    assert_revealed_type(&db, "src/chain.py", "C0 | Unknown");
+    Ok(())
+}
+
+/// Compare diagnostics from fresh databases with either `C.x` or `C.y` read first.
+fn check_attribute_read_orders(
+    model: &str,
+    read_x: &str,
+) -> anyhow::Result<Vec<(&'static str, String)>> {
+    let check = |order: [&str; 2]| -> anyhow::Result<_> {
+        let mut db = TestDbBuilder::new()
+            .with_python_version(PythonVersion::PY314)
+            .with_file(
+                "src/y.py",
+                "from model import C\ndef read(c: C): return c.y\n",
+            )
+            .build()?;
+        db.write_dedented("src/model.py", model)?;
+        db.write_dedented("src/x.py", read_x)?;
+        let mut diagnostics = Vec::new();
+        for path in order {
+            let file = system_path_to_file(&db, path)?;
+            for diagnostic in check_types(&db, program_file(&db, file)) {
+                diagnostics.push((
+                    diagnostic.id().as_str(),
+                    diagnostic.concise_message().to_string(),
+                ));
+            }
+        }
+        Ok(diagnostics)
+    };
+
+    let diagnostics = check(["src/x.py", "src/y.py"])?;
+    assert_eq!(diagnostics, check(["src/y.py", "src/x.py"])?);
+    Ok(diagnostics)
+}
+
+#[test]
+fn nested_records_are_independent_of_file_order() -> anyhow::Result<()> {
+    // Staging a report adds templates once. The original cells stay numeric.
+    let diagnostics = check_attribute_read_orders(
+        r#"
+        ROW = {"name": "Units", "cells": [42], "prior": (42,)}
+        TABLE = {"name": "Totals", "rows": [ROW], "prior": (ROW,)}
+        DEFAULT = {"name": "Sales", "tables": [TABLE], "prior": (TABLE,)}
+
+        class C:
+            def __init__(self):
+                self.x = DEFAULT
+                self.y = self.x
+
+            def stage(self):
+                self.y = self.x | {"templates": [DEFAULT]}
+
+            def commit(self):
+                self.x = self.y
+        "#,
+        r#"
+        from model import C
+
+        def read(report: C):
+            match report.x:
+                case {"tables": [{"rows": [{"cells": [value]}]}]}:
+                    return value.strip()
+        "#,
+    )?;
+    assert_matches!(
+        diagnostics.as_slice(),
+        [("missing-attribute", message)] if message.contains("strip")
+    );
+    Ok(())
+}
+
+#[test]
+fn branching_specializations_are_independent_of_file_order() -> anyhow::Result<()> {
+    // Each specialization has two successors. The depth limit can hide the
+    // difference between them, but subsequent updates still branch in two.
+    let diagnostics = check_attribute_read_orders(
+        r#"
+        from typing import TypeVar
+
+        U = TypeVar("U")
+        Wrap = tuple[tuple[tuple[U] | None] | None] | None
+
+        class Box[T]:
+            next: Box[Wrap[tuple[T] | None]] | Box[Wrap[list[T] | None]]
+
+        class C:
+            def __init__(self):
+                self.x = Box[bytes]()
+
+            def update(self, other: C):
+                self.x = other.y.next
+                self.y = other.x.next
+        "#,
+        "from model import C\ndef read(c: C): c.x.missing\n",
+    )?;
+    assert_matches!(diagnostics.as_slice(), [("missing-attribute", _)]);
+    Ok(())
+}
+
+#[test]
+fn finite_attribute_cycle_preserves_deep_arguments() -> anyhow::Result<()> {
+    let diagnostics = check_attribute_read_orders(
+        r#"
+        class A[T]:
+            next: B[T]
+        class B[T]:
+            next: B[T]
+
+        class C:
+            def __init__(self, value: A[list[list[list[list[list[int] | bytes] | bytes] | bytes] | bytes]]):
+                self.x = value
+            def update(self, other: C):
+                self.x = other.y.next
+                self.y = other.x.next
+        "#,
+        r#"
+        from typing import assert_type
+        from model import A, B, C
+
+        type Deep = list[list[list[list[list[int] | bytes] | bytes] | bytes] | bytes]
+
+        def read(c: C):
+            assert_type(c.x, A[Deep] | B[Deep])
+            assert_type(c.y, B[Deep])
+        "#,
+    )?;
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    Ok(())
+}
+
+#[test]
+fn growing_attribute_types_are_independent_of_file_order() -> anyhow::Result<()> {
+    let diagnostics = check_attribute_read_orders(
+        r#"
+        class Box[T]:
+            next: Box[tuple[T]]
+
+        class C:
+            def __init__(self):
+                self.x = Box[int]()
+            def update(self, other: C):
+                self.x = other.y.next
+                self.y = other.x.next
+        "#,
+        r#"
+        from typing import reveal_type
+        from model import C
+
+        def read(c: C):
+            reveal_type((c.x, c.y))
+            c.x.missing
+        "#,
+    )?;
+    assert_matches!(
+        diagnostics.as_slice(),
+        [("revealed-type", _), ("missing-attribute", _)]
+    );
     Ok(())
 }
 
@@ -1161,6 +1453,54 @@ value.bit_count()
 }
 
 #[test]
+fn variadic_and_literal_overload_filters_skip_generic_inference() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/api.pyi",
+        r#"
+from typing import Literal, overload
+
+@overload
+def f(mode: Literal[0, 1], x: int) -> int: ...
+@overload
+def f[T](mode: Literal[2], x: T) -> T: ...
+@overload
+def f(mode: Literal[0, 2], *xs: str) -> str: ...
+"#,
+    )?;
+    db.write_dedented(
+        "/src/main.py",
+        r#"
+from api import f
+
+def test(xs: list[int], ys: list[str]) -> tuple[int, int, str]:
+    return f(0, *xs), f(1, *xs), f(2, *ys)
+"#,
+    )?;
+
+    // The variadic overload fails on the element type for mode 0 and on the literal
+    // for mode 1. The literal rules out the generic overload in both cases.
+    // For mode 2, the variadic match itself rules out the generic overload.
+    assert_file_diagnostics(&db, "/src/main.py", &[]);
+    let events = db.take_salsa_events();
+    assert_function_query_was_not_run_by_name(&db, "infer_generic_arguments", None, &events);
+
+    // If the variadic overload rejects the element type for mode 2, we need generic inference.
+    db.write_dedented(
+        "/src/fallback.py",
+        r#"
+from typing_extensions import reveal_type
+from api import f
+
+def test(xs: list[bytes]):
+    reveal_type(f(2, *xs))
+"#,
+    )?;
+    assert_revealed_type(&db, "/src/fallback.py", "bytes");
+    Ok(())
+}
+
+#[test]
 fn suppressed_call_error_skips_callable_description() -> anyhow::Result<()> {
     let mut db = setup_db();
     let path = "/src/main.py";
@@ -1209,6 +1549,77 @@ fn first_public_binding<'db>(db: &'db TestDb, file: File, name: &str) -> Definit
         .end_of_scope_symbol_bindings(place_table(db, scope).symbol_id(name).unwrap())
         .find_map(|b| b.binding.definition())
         .expect("no binding found")
+}
+
+#[test]
+fn importing_a_function_skips_unconditional_calls() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    // Include enough calls to trigger eager inference of a block of call predicates.
+    let updates = "registry[0].update(y=2)\n".repeat(32);
+    let source = format!("registry = {{0: dict(x=1)}}\n{updates}\ndef answer() -> int: ...");
+    db.write_files([
+        ("/src/main.py", "from dependency import answer"),
+        ("/src/dependency.py", &source),
+    ])?;
+    let main = system_path_to_file(&db, "/src/main.py")?;
+    let dependency = system_path_to_file(&db, "/src/dependency.py")?;
+
+    db.clear_salsa_events();
+    let answer = global_symbol(&db, main, "answer").place.expect_type();
+    assert!(answer.as_function_literal().is_some());
+    let import_events = db.take_salsa_events();
+
+    // Only reading the registry itself should force inference of its entries.
+    let _ = global_symbol(&db, dependency, "registry");
+    let lookup_events = db.take_salsa_events();
+    let registry = first_public_binding(&db, dependency, "registry");
+    assert_function_query_was_not_run(&db, infer_definition_types, registry, &import_events);
+    assert_function_query_was_run(&db, infer_definition_types, registry, &lookup_events);
+
+    // Making the function unreachable locally doesn't change its imported type.
+    db.write_file(
+        "/src/dependency.py",
+        format!("import sys\nsys.exit()\n{source}"),
+    )?;
+    let answer = global_symbol(&db, main, "answer").place.expect_type();
+    assert!(answer.as_function_literal().is_some());
+    assert_eq!(
+        get_symbol(&db, "/src/dependency.py", &[], "answer").expect_type(),
+        Type::Never
+    );
+    Ok(())
+}
+
+#[test]
+fn changing_a_conditional_call_updates_imported_bindings() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_file(
+        "/src/main.py",
+        "from typing import reveal_type\nfrom dependency import value\nreveal_type(value)",
+    )?;
+    db.write_dedented(
+        "/src/dependency.py",
+        r#"
+        from callbacks import callback
+
+        value = 1
+        if input():
+            value = 2
+            callback()
+        "#,
+    )?;
+    for (return_type, expected) in [
+        ("None", "Literal[1, 2]"),
+        ("Never", "Literal[1]"),
+        ("None", "Literal[1, 2]"),
+    ] {
+        db.write_file(
+            "/src/callbacks.pyi",
+            format!("from typing import Never\ndef callback() -> {return_type}: ..."),
+        )?;
+        assert_revealed_type(&db, "/src/main.py", expected);
+    }
+    Ok(())
 }
 
 #[test]
@@ -1551,6 +1962,34 @@ fn overload_signatures_track_imported_annotations() -> anyhow::Result<()> {
         db.write_file("/src/payload.py", format!("Result = {payload}"))?;
         assert_revealed_type(&db, "/src/main.py", expected);
     }
+    Ok(())
+}
+
+#[test]
+fn parameter_lookup_does_not_infer_unrelated_definitions() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/main.py",
+        "
+        unrelated = 42
+        def f(x: int = 1): y = x
+        ",
+    )?;
+    let file = system_path_to_file(&db, "/src/main.py")?;
+    db.clear_salsa_events();
+    let place = get_symbol(&db, "/src/main.py", &["f"], "x");
+    let ty = place.expect_type();
+    assert_eq!(
+        ty.display(&db, &db.program_environment()).to_string(),
+        "int"
+    );
+    let events = db.take_salsa_events();
+    assert_function_query_was_not_run(
+        &db,
+        infer_definition_types,
+        first_public_binding(&db, file, "unrelated"),
+        &events,
+    );
     Ok(())
 }
 
@@ -2476,7 +2915,7 @@ fn dependency_implicit_instance_attribute() -> anyhow::Result<()> {
     };
     assert_function_query_was_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -2504,7 +2943,7 @@ fn dependency_implicit_instance_attribute() -> anyhow::Result<()> {
 
     assert_function_query_was_not_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -2578,7 +3017,7 @@ fn dependency_own_instance_member() -> anyhow::Result<()> {
     };
     assert_function_query_was_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -2608,7 +3047,7 @@ fn dependency_own_instance_member() -> anyhow::Result<()> {
 
     assert_function_query_was_not_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -2685,7 +3124,7 @@ fn dependency_implicit_class_member() -> anyhow::Result<()> {
     };
     assert_function_query_was_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -2717,7 +3156,7 @@ fn dependency_implicit_class_member() -> anyhow::Result<()> {
 
     assert_function_query_was_not_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(x_rhs_expression(&db)),
         &events,
     );
@@ -2763,7 +3202,7 @@ fn call_type_doesnt_rerun_when_only_callee_changed() -> anyhow::Result<()> {
 
     assert_function_query_was_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(foo_call),
         &events,
     );
@@ -2794,7 +3233,7 @@ fn call_type_doesnt_rerun_when_only_callee_changed() -> anyhow::Result<()> {
 
     assert_function_query_was_not_run(
         &db,
-        infer_expression_types_impl,
+        infer_expression_types_for_key,
         InferExpression::Bare(foo_call),
         &events,
     );
