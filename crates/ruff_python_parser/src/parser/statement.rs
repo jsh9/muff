@@ -6,7 +6,7 @@ use ruff_python_ast::{
     self as ast, AtomicNodeIndex, DecoratorList, ExceptHandler, Expr, ExprContext, IpyEscapeKind,
     Operator, PythonVersion, Stmt, Suite, WithItem,
 };
-use ruff_text_size::{Ranged, TextRange, TextSize};
+use ruff_text_size::{Ranged, TextSize};
 
 use crate::error::StarTupleKind;
 use crate::parser::expression::{ArgumentsContext, EXPR_SET, ParsedExpr};
@@ -363,8 +363,7 @@ impl<'src> Parser<'src> {
                 // def f(): 1, (yield 1)
 
                 // simple_stmt: `... | yield_stmt | star_expressions | ...`
-                let parsed_expr =
-                    self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+                let parsed_expr = self.parse_yield_or_star_expressions();
 
                 if self.at(TokenKind::Equal) {
                     Stmt::Assign(self.parse_assign_statement(parsed_expr, start))
@@ -378,7 +377,10 @@ impl<'src> Parser<'src> {
                     ))
                 } else if self.options.mode == Mode::Ipython && self.at(TokenKind::Question) {
                     Stmt::IpyEscapeCommand(
-                        self.parse_ipython_help_end_escape_command_statement(&parsed_expr),
+                        self.parse_ipython_help_end_escape_command_statement(
+                            &parsed_expr.expr,
+                            token,
+                        ),
                     )
                 } else {
                     Stmt::Expr(ast::StmtExpr {
@@ -1132,7 +1134,8 @@ impl<'src> Parser<'src> {
     /// If the parser isn't positioned at a `?` token.
     fn parse_ipython_help_end_escape_command_statement(
         &mut self,
-        parsed_expr: &ParsedExpr,
+        expr: &Expr,
+        first_token: TokenKind,
     ) -> ast::StmtIpyEscapeCommand {
         // We are permissive than the original implementation because we would allow whitespace
         // between the expression and the suffix while the IPython implementation doesn't allow it.
@@ -1193,7 +1196,13 @@ impl<'src> Parser<'src> {
             IpyEscapeKind::Help
         };
 
-        if parsed_expr.is_parenthesized {
+        // test_err ipython_help_parenthesized_name
+        // # parse_options: {"mode": "ipython"}
+        // (x)?
+        // (x)[0]?
+        // (x).attr??
+
+        if first_token == TokenKind::Lpar {
             let token_range = self.node_range(start);
             self.add_error(
                 ParseErrorType::OtherError(
@@ -1214,12 +1223,12 @@ impl<'src> Parser<'src> {
         }
 
         let mut value = String::new();
-        unparse_expr(self, &parsed_expr.expr, &mut value);
+        unparse_expr(self, expr, &mut value);
 
         ast::StmtIpyEscapeCommand {
             value: value.into_boxed_str(),
             kind,
-            range: self.node_range(parsed_expr.start()),
+            range: self.node_range(expr.start()),
             node_index: AtomicNodeIndex::NONE,
         }
     }
@@ -1257,16 +1266,14 @@ impl<'src> Parser<'src> {
         // x = (*lambda x: x,)
         // x = x := 1
 
-        let mut value =
-            self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+        let mut value = self.parse_yield_or_star_expressions();
 
         if self.at(TokenKind::Equal) {
             // This path is only taken when there are more than one assignment targets.
             self.parse_list(RecoveryContextKind::AssignmentTargets, |parser| {
                 parser.bump(TokenKind::Equal);
 
-                let mut parsed_expr =
-                    parser.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+                let mut parsed_expr = parser.parse_yield_or_star_expressions();
 
                 std::mem::swap(&mut value, &mut parsed_expr);
 
@@ -1345,10 +1352,7 @@ impl<'src> Parser<'src> {
                 // x: Any = *a and b
                 // x: Any = x := 1
                 // x: list = [x, *a | b, *a or b]
-                Some(Box::new(
-                    self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or())
-                        .expr,
-                ))
+                Some(Box::new(self.parse_yield_or_star_expressions().expr))
             } else {
                 // test_err ann_assign_stmt_missing_rhs
                 // x: int =
@@ -1416,7 +1420,7 @@ impl<'src> Parser<'src> {
         // x += *yield from x
         // x += *lambda x: x
         // x += y := 1
-        let value = self.parse_expression_list(ExpressionContext::yield_or_starred_bitwise_or());
+        let value = self.parse_yield_or_star_expressions();
 
         ast::StmtAugAssign {
             target: Box::new(target.expr),
@@ -1542,8 +1546,6 @@ impl<'src> Parser<'src> {
         self.bump(TokenKind::Try);
         self.expect(TokenKind::Colon);
 
-        let mut is_star: Option<bool> = None;
-
         let try_body = self.parse_body(Clause::Try);
 
         let has_except = self.at(TokenKind::Except);
@@ -1572,15 +1574,13 @@ impl<'src> Parser<'src> {
         // except* ExceptionGroup:
         //     pass
         let mut mixed_except_ranges = Vec::new();
-        let mut handlers = Vec::new();
+        let mut handlers: Vec<ExceptHandler> = Vec::new();
         self.parse_clauses(Clause::Except, |p| {
-            let (handler, kind) = p.parse_except_clause();
-            if let ExceptClauseKind::Star(range) = kind {
-                p.add_unsupported_syntax_error(UnsupportedSyntaxErrorKind::ExceptStar, range);
-            }
-            if is_star.is_none() {
-                is_star = Some(kind.is_star());
-            } else if is_star != Some(kind.is_star()) {
+            let handler = p.parse_except_clause();
+            if handlers
+                .first()
+                .is_some_and(|first| first.is_star != handler.is_star)
+            {
                 mixed_except_ranges.push(handler.range());
             }
             if handlers.is_empty() {
@@ -1590,8 +1590,6 @@ impl<'src> Parser<'src> {
         });
         handlers.shrink_to_fit();
 
-        // Empty handler has `is_star` false.
-        let is_star = is_star.unwrap_or_default();
         for handler_err_range in mixed_except_ranges {
             self.add_error(
                 ParseErrorType::OtherError(
@@ -1663,24 +1661,11 @@ impl<'src> Parser<'src> {
             );
         }
 
-        // test_ok except_star_py311
-        // # parse_options: {"target-version": "3.11"}
-        // try: ...
-        // except* ValueError: ...
-
-        // test_err except_star_py310
-        // # parse_options: {"target-version": "3.10"}
-        // try: ...
-        // except* ValueError: ...
-        // except* KeyError: ...
-        // except    *     Error: ...
-
         ast::StmtTry {
             body: try_body,
             handlers,
             orelse,
             finalbody,
-            is_star,
             range: self.node_range(try_start),
             node_index: AtomicNodeIndex::NONE,
         }
@@ -1691,16 +1676,30 @@ impl<'src> Parser<'src> {
     /// # Panics
     ///
     /// If the parser isn't positioned at an `except` token.
-    fn parse_except_clause(&mut self) -> (ExceptHandler, ExceptClauseKind) {
+    fn parse_except_clause(&mut self) -> ExceptHandler {
         let start = self.node_start();
         self.bump(TokenKind::Except);
 
+        // test_ok except_star_py311
+        // # parse_options: {"target-version": "3.11"}
+        // try: ...
+        // except* ValueError: ...
+
+        // test_err except_star_py310
+        // # parse_options: {"target-version": "3.10"}
+        // try: ...
+        // except* ValueError: ...
+        // except* KeyError: ...
+        // except    *     Error, TypeError: ...
+
         let star_token_range = self.current_token_range();
-        let block_kind = if self.eat(TokenKind::Star) {
-            ExceptClauseKind::Star(star_token_range)
-        } else {
-            ExceptClauseKind::Normal
-        };
+        let is_star = self.eat(TokenKind::Star);
+        if is_star {
+            self.add_unsupported_syntax_error(
+                UnsupportedSyntaxErrorKind::ExceptStar,
+                star_token_range,
+            );
+        }
 
         let type_ = if self.at_expr() {
             // test_err except_stmt_invalid_expression
@@ -1767,7 +1766,7 @@ impl<'src> Parser<'src> {
             }
             Some(Box::new(parsed_expr.expr))
         } else {
-            if block_kind.is_star() || self.at(TokenKind::As) {
+            if is_star || self.at(TokenKind::As) {
                 // test_err except_stmt_missing_exception
                 // try:
                 //     pass
@@ -1826,16 +1825,14 @@ impl<'src> Parser<'src> {
 
         let except_body = self.parse_body(Clause::Except);
 
-        (
-            ExceptHandler::ExceptHandler(ast::ExceptHandlerExceptHandler {
-                type_,
-                name,
-                body: except_body,
-                range: self.node_range(start),
-                node_index: AtomicNodeIndex::NONE,
-            }),
-            block_kind,
-        )
+        ExceptHandler {
+            is_star,
+            type_,
+            name,
+            body: except_body,
+            range: self.node_range(start),
+            node_index: AtomicNodeIndex::NONE,
+        }
     }
 
     /// Parses a `for` statement.
@@ -2396,7 +2393,7 @@ impl<'src> Parser<'src> {
                     Expr::Named(_) => ParseErrorType::UnparenthesizedNamedExpression,
                     Expr::Starred(_) => ParseErrorType::InvalidStarredExpressionUsage,
                     Expr::Yield(_) | Expr::YieldFrom(_) => {
-                        ParseErrorType::InvalidYieldExpressionUsage
+                        ParseErrorType::UnparenthesizedYieldExpression
                     }
                     _ => continue,
                 };
@@ -2492,8 +2489,9 @@ impl<'src> Parser<'src> {
                 //
                 // Thus, we can conclude that the grammar used should be:
                 //      (yield_expr | star_named_expression)
-                self.parse_named_expression_or_higher(
-                    ExpressionContext::yield_or_starred_bitwise_or(),
+                self.parse_yield_or(
+                    ExpressionContext::starred_bitwise_or(),
+                    Self::parse_named_expression_or_higher,
                 )
             }
             WithItemParsingState::Regular => self.parse_conditional_expression_or_higher(),
@@ -3664,136 +3662,90 @@ impl<'src> Parser<'src> {
     /// See: <https://docs.python.org/3/reference/compound_stmts.html#grammar-token-python-grammar-type_param>
     fn parse_type_param(&mut self) -> ast::TypeParam {
         let start = self.node_start();
-
-        // TODO(dhruvmanila): CPython throws an error if `TypeVarTuple` or `ParamSpec`
-        // has bounds:
-        //
-        //    type X[*T: int] = int
-        //             ^^^^^
-        // SyntaxError: cannot use bound with TypeVarTuple
-        //
-        // We should do the same but currently we can't without throwing away the parsed
-        // expression because the AST can't contain it.
-
-        // test_ok type_param_type_var_tuple
-        // type X[*Ts] = int
-        // type X[*Ts = int] = int
-        // type X[*Ts = *int] = int
-        // type X[T, *Ts] = int
-        // type X[T, *Ts = int] = int
-        if self.eat(TokenKind::Star) {
-            let name = self.parse_identifier();
-
-            let default = if self.eat(TokenKind::Equal) {
-                if self.at_expr() {
-                    // test_err type_param_type_var_tuple_invalid_default_expr
-                    // type X[*Ts = *int] = int
-                    // type X[*Ts = *int or str] = int
-                    // type X[*Ts = yield x] = int
-                    // type X[*Ts = yield from x] = int
-                    // type X[*Ts = x := int] = int
-                    Some(Box::new(
-                        self.parse_conditional_expression_or_higher_impl(
-                            ExpressionContext::starred_bitwise_or(),
-                        )
-                        .expr,
-                    ))
-                } else {
-                    // test_err type_param_type_var_tuple_missing_default
-                    // type X[*Ts =] = int
-                    // type X[*Ts =, T2] = int
-                    self.add_error(
-                        ParseErrorType::ExpectedExpression,
-                        self.current_token_range(),
-                    );
-                    None
-                }
-            } else {
-                None
-            };
-
-            // test_err type_param_type_var_tuple_bound
-            // type X[*T: int] = int
-            ast::TypeParam::TypeVarTuple(ast::TypeParamTypeVarTuple {
-                range: self.node_range(start),
-                name,
-                default,
-                node_index: AtomicNodeIndex::NONE,
-            })
-
-        // test_ok type_param_param_spec
-        // type X[**P] = int
-        // type X[**P = int] = int
-        // type X[T, **P] = int
-        // type X[T, **P = int] = int
+        let kind = if self.eat(TokenKind::Star) {
+            // test_ok type_param_type_var_tuple
+            // type X[*Ts] = int
+            // type X[*Ts = int] = int
+            // type X[*Ts = *int] = int
+            // type X[T, *Ts] = int
+            // type X[T, *Ts = int] = int
+            ast::TypeParamKind::TypeVarTuple
         } else if self.eat(TokenKind::DoubleStar) {
-            let name = self.parse_identifier();
-
-            let default = if self.eat(TokenKind::Equal) {
-                if self.at_expr() {
-                    // test_err type_param_param_spec_invalid_default_expr
-                    // type X[**P = *int] = int
-                    // type X[**P = yield x] = int
-                    // type X[**P = yield from x] = int
-                    // type X[**P = x := int] = int
-                    // type X[**P = *int] = int
-                    Some(Box::new(self.parse_conditional_expression_or_higher().expr))
-                } else {
-                    // test_err type_param_param_spec_missing_default
-                    // type X[**P =] = int
-                    // type X[**P =, T2] = int
-                    self.add_error(
-                        ParseErrorType::ExpectedExpression,
-                        self.current_token_range(),
-                    );
-                    None
-                }
-            } else {
-                None
-            };
-
-            // test_err type_param_param_spec_bound
-            // type X[**T: int] = int
-            ast::TypeParam::ParamSpec(ast::TypeParamParamSpec {
-                range: self.node_range(start),
-                name,
-                default,
-                node_index: AtomicNodeIndex::NONE,
-            })
+            // test_ok type_param_param_spec
+            // type X[**P] = int
+            // type X[**P = int] = int
+            // type X[T, **P] = int
+            // type X[T, **P = int] = int
+            ast::TypeParamKind::ParamSpec
+        } else {
             // test_ok type_param_type_var
             // type X[T] = int
             // type X[T = int] = int
             // type X[T: int = int] = int
             // type X[T: (int, int) = int] = int
             // type X[T: int = int, U: (int, int) = int] = int
-        } else {
-            let name = self.parse_identifier();
+            ast::TypeParamKind::TypeVar
+        };
+        let name = self.parse_identifier();
 
-            let bound = if self.eat(TokenKind::Colon) {
-                if self.at_expr() {
-                    // test_err type_param_invalid_bound_expr
-                    // type X[T: *int] = int
-                    // type X[T: yield x] = int
-                    // type X[T: yield from x] = int
-                    // type X[T: x := int] = int
-                    Some(Box::new(self.parse_conditional_expression_or_higher().expr))
-                } else {
-                    // test_err type_param_missing_bound
-                    // type X[T: ] = int
-                    // type X[T1: , T2] = int
+        let bound = if self.at(TokenKind::Colon) && name.is_valid() {
+            if kind.is_variadic() {
+                // test_err type_param_type_var_tuple_bound
+                // type X[*T: int] = int
+                // def f[*Ts: int, T](x: T) -> T: ...
+
+                // test_err type_param_param_spec_bound
+                // type X[**T: int] = int
+                // type X[**P: int, U] = tuple[U]
+                self.add_error(
+                    ParseErrorType::VariadicTypeParamWithBound,
+                    self.current_token_range(),
+                );
+            }
+            self.bump(TokenKind::Colon);
+            if self.at_expr() {
+                // test_err type_param_invalid_bound_expr
+                // type X[T: *int] = int
+                // type X[T: yield x] = int
+                // type X[T: yield from x] = int
+                // type X[T: x := int] = int
+                Some(Box::new(self.parse_conditional_expression_or_higher().expr))
+            } else {
+                // test_err type_param_missing_bound
+                // type X[T: ] = int
+                // type X[T1: , T2] = int
+                // type X[*Ts:, T] = T
+                // type X[**P:] = int
+                if !kind.is_variadic() {
                     self.add_error(
                         ParseErrorType::ExpectedExpression,
                         self.current_token_range(),
                     );
-                    None
                 }
-            } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
-            let equal_token_start = self.node_start();
-            let default = if self.eat(TokenKind::Equal) {
-                if self.at_expr() {
+        let equal_token_start = self.node_start();
+        let default = if self.eat(TokenKind::Equal) {
+            if self.at_expr() {
+                let context = if kind == ast::TypeParamKind::TypeVarTuple {
+                    // test_err type_param_type_var_tuple_invalid_default_expr
+                    // type X[*Ts = *int or str] = int
+                    // type X[*Ts = yield x] = int
+                    // type X[*Ts = yield from x] = int
+                    // type X[*Ts = x := int] = int
+                    ExpressionContext::starred_bitwise_or()
+                } else {
+                    // test_err type_param_param_spec_invalid_default_expr
+                    // type X[**P = *int] = int
+                    // type X[**P = yield x] = int
+                    // type X[**P = yield from x] = int
+                    // type X[**P = x := int] = int
+                    // type X[**P = *int] = int
+
                     // test_err type_param_type_var_invalid_default_expr
                     // type X[T = *int] = int
                     // type X[T = yield x] = int
@@ -3801,49 +3753,59 @@ impl<'src> Parser<'src> {
                     // type X[T = yield from x] = int
                     // type X[T = x := int] = int
                     // type X[T: int = *int] = int
-                    Some(Box::new(self.parse_conditional_expression_or_higher().expr))
-                } else {
-                    // test_err type_param_type_var_missing_default
-                    // type X[T =] = int
-                    // type X[T: int =] = int
-                    // type X[T1 =, T2] = int
-                    self.add_error(
-                        ParseErrorType::ExpectedExpression,
-                        self.current_token_range(),
-                    );
-                    None
-                }
-            } else {
-                None
-            };
+                    ExpressionContext::default()
+                };
+                let default = self.parse_conditional_expression_or_higher_impl(context);
 
-            // test_ok type_param_default_py313
-            // # parse_options: {"target-version": "3.13"}
-            // type X[T = int] = int
-            // def f[T = int](): ...
-            // class C[T = int](): ...
+                // test_ok type_param_default_py313
+                // # parse_options: {"target-version": "3.13"}
+                // type X[T = int] = int
+                // def f[T = int](): ...
+                // class C[T = int](): ...
 
-            // test_err type_param_default_py312
-            // # parse_options: {"target-version": "3.12"}
-            // type X[T = int] = int
-            // def f[T = int](): ...
-            // class C[T = int](): ...
-            // class D[S, T = int, U = uint](): ...
-
-            if default.is_some() {
+                // test_err type_param_default_py312
+                // # parse_options: {"target-version": "3.12"}
+                // type X[T = int] = int
+                // def f[T = int](): ...
+                // class C[T = int](): ...
+                // class D[S, T = int, U = uint](): ...
+                // type X[*Ts = *tuple[int]] = int
+                // type Y[**P = [int]] = int
                 self.add_unsupported_syntax_error(
                     UnsupportedSyntaxErrorKind::TypeParamDefault,
                     self.node_range(equal_token_start),
                 );
-            }
+                Some(Box::new(default.expr))
+            } else {
+                // test_err type_param_type_var_tuple_missing_default
+                // type X[*Ts =] = int
+                // type X[*Ts =, T2] = int
 
-            ast::TypeParam::TypeVar(ast::TypeParamTypeVar {
-                range: self.node_range(start),
-                name,
-                bound,
-                default,
-                node_index: AtomicNodeIndex::NONE,
-            })
+                // test_err type_param_param_spec_missing_default
+                // type X[**P =] = int
+                // type X[**P =, T2] = int
+
+                // test_err type_param_type_var_missing_default
+                // type X[T =] = int
+                // type X[T: int =] = int
+                // type X[T1 =, T2] = int
+                self.add_error(
+                    ParseErrorType::ExpectedExpression,
+                    self.current_token_range(),
+                );
+                None
+            }
+        } else {
+            None
+        };
+
+        ast::TypeParam {
+            range: self.node_range(start),
+            node_index: AtomicNodeIndex::NONE,
+            kind,
+            name,
+            bound,
+            default,
         }
     }
 
@@ -4186,23 +4148,6 @@ impl ElifOrElse {
             ElifOrElse::Elif => Clause::ElIf,
             ElifOrElse::Else => Clause::Else,
         }
-    }
-}
-
-/// The kind of the except clause.
-#[derive(Debug, Copy, Clone)]
-enum ExceptClauseKind {
-    /// A normal except clause e.g., `except Exception as e: ...`.
-    Normal,
-    /// An except clause with a star e.g., `except *: ...`.
-    ///
-    /// Contains the star's [`TextRange`] for error reporting.
-    Star(TextRange),
-}
-
-impl ExceptClauseKind {
-    const fn is_star(self) -> bool {
-        matches!(self, ExceptClauseKind::Star(..))
     }
 }
 

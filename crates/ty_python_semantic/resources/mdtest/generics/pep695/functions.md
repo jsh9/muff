@@ -1275,6 +1275,37 @@ def _(
     reveal_type(invariant_correlated(x, y))  # revealed: A | B
 ```
 
+## Returning an overloaded callback with a gradual parameter
+
+A gradual parameter in one overload does not prevent calling the other overload with an `int`.
+
+```py
+from typing import Any, Callable, overload
+
+def keep[T, R](f: Callable[[T], R]) -> Callable[[T], R]:
+    return f
+
+@overload
+def f(x: list[Any], /) -> str: ...
+@overload
+def f(x: int, /) -> bytes: ...
+def f(x: list[Any] | int, /) -> str | bytes:
+    return str(x) if isinstance(x, list) else bytes(x)
+
+reveal_type(keep(f)(1))  # revealed: bytes
+```
+
+The same holds when `T` is the first parameter and `P` captures an empty list in both overloads.
+
+```py
+from typing import Concatenate
+
+def keep_with_tail[T, **P, R](f: Callable[Concatenate[T, P], R]) -> Callable[Concatenate[T, P], R]:
+    return f
+
+reveal_type(keep_with_tail(f)(1))  # revealed: bytes
+```
+
 ## Overlapping overloads in generic callbacks
 
 Overlapping overloads do not promise all of their return types simultaneously. A generic wrapper
@@ -2355,6 +2386,38 @@ info: Type variable defined here
   |                 ^^^^^^^^^^^^^
 ```
 
+## Constrained callback factories
+
+Binding `1` requires the callback returned by `factory` to accept `int`, so at least one argument to
+`factory` must be an `int`.
+
+```pyi
+from typing import Callable
+
+def factory[U: (int, str, bytes), V: (int, str)](x: U, y: V) -> Callable[[U | V], None]: ...
+def bind[T: (int, str), **P](f: Callable[P, Callable[[T], None]], item: T) -> Callable[P, None]: ...
+def bind_with_bytes[T: (int, str, bytes), **P](f: Callable[P, Callable[[T], None]], item: T) -> Callable[P, None]: ...
+
+bind(factory, 1)("a", 1)  # ok
+# TODO: Some constraint orders still allow two strings.
+bind_with_bytes(factory, 1)("a", "b")  # error: [invalid-argument-type]
+```
+
+## Constrained callback results with a literal union
+
+Even when several choices match, the result should be assignable to their union.
+
+```pyi
+from typing import Any, Callable, Literal
+
+type Pair = tuple[int, Literal[0, 1, 2, 3, 4, 5, 6, 7]]
+
+def pick[T: (str, int, Pair), **P](f: Callable[P, Callable[[T], None]]) -> Callable[P, T]: ...
+def factory[A, B, C](x: A | B | C) -> Callable[[tuple[Any, A | B | C] | str | int], None]: ...
+
+result: str | int | Pair = pick(factory)("x")  # ok
+```
+
 ## Constraint diagnostics across modules
 
 The diagnostic points to the parameter and type variable in the module where they are declared. It
@@ -3200,6 +3263,156 @@ class B(Base): ...
 def check(receiver: A | B, ints: list[int]) -> None:
     receiver.run(0, 1, "ok")  # ok
     receiver.run(0, *ints)  # error: [invalid-argument-type]
+```
+
+## Overload resolution with a union upper bound
+
+If no overload accepts `T` directly, we try each member of its union bound. Every member must match.
+Here, the `bytearray` overload returns `bytes`, so the combined result is `str | bytes` and we can't
+promise to return `T`.
+
+`overloaded.pyi`:
+
+```pyi
+from typing import overload
+
+@overload
+def freeze(x: str) -> str: ...
+@overload
+def freeze(x: bytearray) -> bytes: ...
+```
+
+```py
+from overloaded import freeze
+
+def good[T: str | bytearray](x: T) -> tuple[T, str | bytes]:
+    reveal_type(freeze(x))  # revealed: str | bytes
+    return x, freeze(x)  # ok
+
+def bad[T: str | bytearray](x: T) -> T:
+    # error: [invalid-explicit-return] "expected `T@bad`, found `str | bytes`"
+    return freeze(x)
+
+def unsupported[U: str | int](x: U) -> None:
+    freeze(x)  # error: [no-matching-overload]
+```
+
+## Union bounds after alias expansion and narrowing
+
+A union alias inside a bound and a bounded type variable inside a union can both contribute
+alternatives. If the argument has been narrowed, only the remaining alternatives need to match.
+
+```py
+from typing import overload
+
+@overload
+def size(x: str) -> int: ...
+@overload
+def size(x: bytes) -> int: ...
+@overload
+def size(x: None) -> int: ...
+def size(x):
+    return 0 if x is None else len(x)
+
+type Text = str | bytes
+
+def nested[T: Text | None](x: T) -> None:
+    reveal_type(size(x))  # revealed: int
+
+def mixed[U: Text](x: U | None) -> None:
+    reveal_type(size(x))  # revealed: int
+
+def narrowed[V: str | bytes | int](x: V) -> None:
+    size(x)  # error: [no-matching-overload]
+    if not isinstance(x, int):
+        reveal_type(size(x))  # revealed: int
+```
+
+## Preserving a type variable during overload argument expansion
+
+In `or_default(x, value)`, expanding `value` alone lets us keep the original type `T` for the
+default. In `or_default(None, value=x)`, we need to split `T` itself. The string case still returns
+`x`, so its type is `T & str`.
+
+`overloaded.pyi`:
+
+```pyi
+from typing import overload
+
+@overload
+def or_default[T](default: T, value: None) -> T: ...
+@overload
+def or_default[S: str](default: object, value: S) -> S: ...
+```
+
+```py
+from overloaded import or_default
+
+def check[T: str | None](x: T, value: str | None) -> None:
+    reveal_type(or_default(x, None))  # revealed: T@check
+    reveal_type(or_default(x, value))  # revealed: str | T@check
+    reveal_type(or_default(None, value=x))  # revealed: (T@check & str) | None
+```
+
+## Preserving unrelated arguments when expanding a bound
+
+Only `key` determines which overload matches. Expanding it first lets us infer a single list type
+for the whole union in `value`. When `value` comes first, we split off `None` but can still keep `T`
+intact, whether the key is a union or a type variable with that bound.
+
+```py
+from typing import overload
+
+@overload
+def collect[V](key: str, value: V) -> list[V]: ...
+@overload
+def collect[V](key: bytes, value: V) -> list[V]: ...
+def collect(key, value):
+    return [value]
+
+def check[K: str | bytes, T: str | bytes](key: K, plain: str | bytes, value: T | None) -> None:
+    reveal_type(collect(key, value))  # revealed: list[T@check | None]
+    reveal_type(collect(value=value, key=plain))  # revealed: list[T@check] | list[None]
+    reveal_type(collect(value=value, key=key))  # revealed: list[T@check] | list[None]
+```
+
+If `None` has its own overload, each argument can match an overload independently. Once we split
+`value` into `T` and `None`, splitting `key` is enough. Splitting `T` as well would lose the
+`list[T]` result.
+
+```py
+@overload
+def maybe_collect[V: str | bytes](value: V, key: str) -> list[V]: ...
+@overload
+def maybe_collect[V: str | bytes](value: V, key: bytes) -> list[V]: ...
+@overload
+def maybe_collect(value: None, key: str | bytes) -> None: ...
+def maybe_collect(value, key):
+    return None if value is None else [value]
+
+def optional[T: str | bytes, K: str | bytes](value: T | None, key: K) -> None:
+    reveal_type(maybe_collect(value, key))  # revealed: list[T@optional] | None
+```
+
+## Retrying with a union bound after reaching the expansion limit
+
+Expanding the two tuples would produce 1,024 argument lists. Splitting the bound of `key` resolves
+the call in just two cases, with both tuples left intact.
+
+```py
+from typing import overload
+
+@overload
+def lookup(key: str, a: object, b: object) -> str: ...
+@overload
+def lookup(key: bytes, a: object, b: object) -> bytes: ...
+def lookup(key, a, b):
+    return key
+
+Flags = tuple[bool, bool, bool, bool, bool]
+
+def check[K: str | bytes](key: K, flags: Flags) -> None:
+    reveal_type(lookup(key, flags, flags))  # revealed: str | bytes
 ```
 
 ## Independent specializations during overload argument expansion
@@ -4277,6 +4490,30 @@ A callable supplied by the bare `T` arm can also provide the parameter type of a
 def register[T](handlers: list[T] | T, handler: T | Callable[[object], str]) -> None: ...
 def _(handlers: list[Callable[[str], str]]):
     register(handlers, lambda s: reveal_type(s))  # revealed: str
+```
+
+## Nested calls with fixed and generic parameter types
+
+The `chunks` parameter gives the empty list its `bytes` element type. The annotation on `pair`
+determines the first tuple element type for `cls`, taking precedence over the `str` default in
+`pair_type`.
+
+```toml
+[environment]
+python-version = "3.13"
+```
+
+```py
+def pair_type[U = str]() -> type[tuple[U, object]]:
+    raise NotImplementedError
+
+def decode[T](chunks: list[bytes], cls: type[tuple[T, object]]) -> tuple[T, object]:
+    raise NotImplementedError
+
+pair: tuple[int, object] = decode(
+    reveal_type([]),  # revealed: list[bytes]
+    reveal_type(pair_type()),  # revealed: type[tuple[int, object]]
+)
 ```
 
 ## Nested calls with optional return context
@@ -6758,6 +6995,26 @@ def leaf[V](entry: tuple[V, V]) -> V:
     return subtree(entry)
 ```
 
+## Recursive alias in a generic return union
+
+Checking `g(x)` against the caller's return annotation used to
+[overflow the stack](https://github.com/astral-sh/ty/issues/5114). Passing a string to `g` is valid,
+but its result need not match the caller's `T | Tree[T]`.
+
+```py
+type Tree[T] = list[list[list[T]] | Tree[T]]
+
+def g[T](x: T) -> T | Tree[T]:
+    return x
+
+def good[T](x: T) -> T | Tree[T]:
+    return g(x)  # ok
+
+def bad[T](x: T) -> T | Tree[T]:
+    # error: [invalid-explicit-return]
+    return g("s")
+```
+
 ## Recursive protocol bound with a generic method
 
 `Node.label` accepts a `str` and returns another `Node` with its label. Matching `Tree.label`
@@ -7002,6 +7259,250 @@ def example(output: list[Literal["a", "b"]]):
     run: Callable[[Wrap], None] = make_runner("a", output, lambda item: output.append(item))
 ```
 
+## Inferring both ends of a callable
+
+When a wrapper returns the result of a generic callback, the inputs we infer for the wrapper can
+also constrain its return type.
+
+```py
+from collections.abc import Callable
+
+def identity[T](x: T) -> T:
+    return x
+
+def consume(x: int) -> None: ...
+def decorate[T, R](sink: Callable[[T], None], fn: Callable[[T], R], default: R) -> Callable[[T], R]:
+    def wrapped(x: T) -> R:
+        sink(x)
+        try:
+            return fn(x)
+        except ValueError:
+            return default
+    return wrapped
+
+def check(default: str):
+    # Passing identity requires T ≤ R. If we choose int for T, then R must
+    # include both the int returned by identity and the str default.
+    wrapped = decorate(consume, identity, default)
+    # revealed: (int, /) -> int | str
+    reveal_type(wrapped)
+```
+
+Using a type alias for the input should give us the same return type.
+
+```py
+type Number = int
+
+def consume_number(x: Number) -> None: ...
+def check_alias(default: str):
+    wrapped = decorate(consume_number, identity, default)
+    # revealed: int | str
+    reveal_type(wrapped(1))
+    wrapped(1).upper()  # error: [missing-union-attribute]
+```
+
+When the wrapper passes the same argument to two callbacks, the argument must satisfy both
+callbacks' parameter types. This includes any upper bound on a callback's typevar.
+
+```py
+def log(x: object) -> None: ...
+def nonnegative[V: int](x: V) -> V:
+    if x < 0:
+        raise ValueError
+    return x
+
+# log accepts any object, but nonnegative requires an integer. Choosing int
+# for both T and R also accommodates the default.
+# TODO(#29027): Accept this call and infer (int, /) -> int.
+checked = decorate(log, nonnegative, 0)  # error: [invalid-argument-type]
+# revealed: (object, /) -> object
+reveal_type(checked)
+checked(1)
+```
+
+The same applies to a callback's declared constraints.
+
+```py
+def twice[V: (int, str)](x: V) -> V:
+    return x + x
+
+# Only integers and strings satisfy the constraints on the input to twice.
+doubled = decorate(log, twice, 0)
+# revealed: (object, /) -> object
+reveal_type(doubled)
+# TODO(#29027): Reject this call. Neither choice for V allows None.
+doubled(None)
+```
+
+Restricting the callback's return type can also limit which inputs the wrapper accepts.
+
+```py
+def consume_text(x: str) -> None: ...
+def ratio[T, N: (int, float)](sink: Callable[[T], None], fn: Callable[[T], N]) -> Callable[[T], tuple[int, int]]:
+    def wrapped(x: T) -> tuple[int, int]:
+        sink(x)
+        return fn(x).as_integer_ratio()
+    return wrapped
+
+# Passing identity requires T ≤ N. Neither int nor float allows T to be str.
+wrapped = ratio(consume_text, identity)
+wrapped("text")  # error: [invalid-argument-type]
+```
+
+The same restriction applies when two inputs independently constrain the result of the callback.
+
+```py
+def first[T](x: T, y: T) -> T:
+    return x
+
+def consume_pair(x: str, y: str) -> None: ...
+def pair_ratio[X, Y, N: (int, float)](sink: Callable[[X, Y], None], fn: Callable[[X, Y], N]) -> Callable[[X, Y], tuple[int, int]]:
+    def wrapped(x: X, y: Y) -> tuple[int, int]:
+        sink(x, y)
+        return fn(x, y).as_integer_ratio()
+    return wrapped
+
+# Passing first requires X ≤ N and Y ≤ N.
+pair = pair_ratio(consume_pair, first)
+# error: [invalid-argument-type]
+# error: [invalid-argument-type]
+pair("a", "b")
+```
+
+Conversely, a callback can constrain both outputs. Widening the outputs to accommodate a fallback
+must still respect the declared choices for the input.
+
+```py
+def duplicate[T](value: T) -> tuple[T, T]:
+    return value, value
+
+def nonnegative_pair[X, Y, N: (int, float)](fn: Callable[[N], tuple[X, Y]], fallback: tuple[X, Y]) -> Callable[[N], tuple[X, Y]]:
+    def wrapped(value: N) -> tuple[X, Y]:
+        return fn(value) if value >= 0 else fallback
+    return wrapped
+
+def check_pair(fallback: tuple[object, object]) -> None:
+    # Passing duplicate requires N ≤ X and N ≤ Y.
+    pair = nonnegative_pair(duplicate, fallback)
+    pair(1)  # ok
+    pair("a")  # error: [invalid-argument-type]
+```
+
+## Chaining generic callbacks
+
+When we pass the result of each callback to the next, we need a specialization of each callback that
+works for both its input and its output.
+
+```py
+from collections.abc import Callable
+
+def identity[T](x: T) -> T:
+    return x
+
+def pipe[A: (str, object), B: str | bytes, C](x: A, f: Callable[[A], B], g: Callable[[B], C], h: Callable[[C], bytes]) -> bytes:
+    return h(g(f(x)))
+
+pipe("ok", identity, identity, str.encode)  # ok
+# TODO: Reject this call. Both identity calls pass the bytes through unchanged,
+# so str.encode receives bytes. No specialization satisfies bytes ≤ A ≤ B ≤ C ≤ str.
+pipe(b"no", identity, identity, str.encode)
+```
+
+## Independent constrained callbacks
+
+When we pass in independent callbacks, which use different unrelated typevars, the solution we
+choose for one cannot affect the solution we choose for the others. We should be able to solve them
+independently, and not have to check all combinations of per-callback solutions.
+
+```py
+from collections.abc import Callable
+
+def identity[X](x: X) -> X:
+    return x
+
+def wrap[
+    W,
+    A: (int, str, bytes, tuple[()]),
+    B: (int, str, bytes, tuple[()]),
+    C: (int, str, bytes, tuple[()]),
+    D: (int, str, bytes, tuple[()]),
+    E: (int, str, bytes, tuple[()]),
+    R,
+    S,
+    T,
+    U,
+    V,
+](
+    x: W,
+    cb0: Callable[[A], R],
+    cb1: Callable[[B], S],
+    cb2: Callable[[C], T],
+    cb3: Callable[[D], U],
+    cb4: Callable[[E], V],
+) -> W:
+    return x
+
+# Each callback has four possible input types. The choice for one callback has no bearing
+# on the others or on the return type of `wrap`, which depends only on `x`.
+#
+# TODO: Infer Literal[42]. Projecting the Cartesian product of the callbacks' choices
+# exhausts the type-term budget and loses the solution for W.
+# revealed: Unknown
+reveal_type(wrap(42, identity, identity, identity, identity, identity))
+```
+
+## Merging specializations of a constrained type variable
+
+When two parameters share a constrained typevar, we need a single choice that works for both
+arguments. Taking the union of the choices for each parameter independently loses that relationship.
+
+```py
+from collections.abc import Callable
+
+def identity[V](value: V) -> V:
+    return value
+
+def combine[T: (int, str), R](fn: Callable[[T], R], default: R) -> Callable[[T, T], R]:
+    def run(x: T, y: T) -> R:
+        try:
+            return fn(x + y)
+        except ValueError:
+            return default
+    return run
+
+def check(default: int) -> None:
+    # We can add two integers or concatenate two strings. The inferred
+    # signature also lets us mix the two.
+    add = combine(identity, default)
+    # revealed: (int | str, int | str, /) -> int | str
+    reveal_type(add)
+    add(1, 2)  # ok
+    # TODO(ty#4903): Reject this call. No specialization of T accepts both arguments.
+    add(1, "x")
+```
+
+When a factory specializes a typevar for a closure, that choice must hold across calls to the same
+closure. The closure can save a value from one call and use it in the next.
+
+```py
+def combine_with_first[T: (int, str), R](fn: Callable[[T], R], default: R) -> Callable[[T], R]:
+    first: list[T] = []
+
+    def run(x: T) -> R:
+        first.append(x)
+        return fn(first[0] + x)
+    return run
+
+def check_closure(default: int) -> None:
+    add = combine_with_first(identity, default)
+    # revealed: (int | str, /) -> int | str
+    reveal_type(add)
+    add(1)  # ok
+    # TODO(ty#4903): Reject this call. The closure saved 1 on the first call, so this
+    # call tries to evaluate 1 + "b".
+    add("b")
+```
+
 ## Related type parameters in higher-order functions
 
 Both declaration orders preserve the output bound when the input tuple is empty.
@@ -7166,6 +7667,57 @@ class BoundedSetter(Base):
 
     @value.setter
     def value[I: int](self, value: I) -> None: ...  # error: [incompatible-property-override]
+```
+
+## Type variables in instance attributes
+
+Even though `Record` matches `Base`, matching its inferred `value` attribute against `HasValue` also
+constrains `T`.
+
+```py
+from typing import Protocol
+
+class HasValue(Protocol):
+    @property
+    def value(self) -> int: ...
+
+class Base: ...
+
+type Source = Base | HasValue | list[Source]
+
+class Record(Base):
+    def update[T](self, source: Source, value: T | None = None) -> T | None:
+        if value is not None:
+            self.value = value
+        return value
+
+reveal_type(Record().update(Record()))  # revealed: int | None
+```
+
+## Enum literals as protocol arguments
+
+`Color.RED` satisfies `Red`, but its fallback type `Color` has a less precise name. Inference
+therefore uses error recovery and preserves the literal type of `item`.
+
+```py
+from enum import Enum
+from typing import Literal, Protocol
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+
+class Red(Protocol):
+    @property
+    def name(self) -> Literal["RED"]: ...
+
+def collect[T](item: T, color: Red) -> list[T]:
+    return [item]
+
+def check(red: Red):
+    reveal_type(collect(42, red))  # revealed: list[int]
+    reveal_type(collect(42, Color.RED))  # revealed: list[Literal[42]]
+    collect(42, Color.BLUE)  # error: [invalid-argument-type]
 ```
 
 ## Recursive calls preserve captured type variables

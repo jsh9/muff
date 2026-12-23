@@ -357,6 +357,31 @@ replace(record, id=9)  # error: [unknown-argument]
 record.__replace__(id=9)  # error: [unknown-argument]
 ```
 
+## Fields of type `Never`
+
+Both `__init__` and `__replace__` preserve a field's `Never` annotation.
+
+```toml
+[environment]
+python-version = "3.13"
+```
+
+```py
+from dataclasses import dataclass
+from typing import Never, assert_never
+
+@dataclass
+class Impossible:
+    value: Never
+
+reveal_type(Impossible.__init__)  # revealed: (self: Impossible, /, value: Never) -> None
+reveal_type(Impossible.__replace__)  # revealed: (self: Impossible, /, *, value: Never = ...) -> Impossible
+Impossible(value=1)  # error: [invalid-argument-type]
+
+def _(d: Impossible):
+    assert_never(d.value)
+```
+
 ## `@dataclass` calls with arguments
 
 The `@dataclass` decorator can take several arguments to customize the existence of the generated
@@ -2730,7 +2755,6 @@ error[missing-argument]: No argument provided for required parameter `y`
    |
 13 | C(3, "")
    | ^^^^^^^^
-
 
 error[too-many-positional-arguments]: Too many positional arguments: expected 2, got 3
   --> src/mdtest_snippet.py:13:6

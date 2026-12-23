@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, anyhow};
 use insta::assert_snapshot;
@@ -12,7 +12,6 @@ use ruff_db::files::{File, FileError, system_path_to_file};
 use ruff_db::source::source_text;
 use ruff_db::system::{
     OsSystem, System, SystemPath, SystemPathBuf, TestSystem, UserConfigDirectoryOverrideGuard,
-    file_time_now,
 };
 use ruff_python_ast::PythonVersion;
 use ruff_python_trivia::textwrap::dedent;
@@ -439,6 +438,7 @@ impl<'a> SetupContext<'a> {
 
     /// Controls whether setup starts watching. Defaults to true.
     /// When false, call [`TestCase::start_watching`] after preparing the filesystem.
+    #[cfg(feature = "test-uv")]
     fn set_watch(&mut self, watch: bool) {
         self.watch = watch;
     }
@@ -670,8 +670,7 @@ fn write_file(path: impl AsRef<SystemPath>, content: &str) -> anyhow::Result<()>
 fn update_file(path: impl AsRef<SystemPath>, content: &str) -> anyhow::Result<()> {
     let path = path.as_ref().as_std_path();
 
-    let metadata = path.metadata()?;
-    let last_modified_time = filetime::FileTime::from_last_modification_time(&metadata);
+    let last_modified_time = path.metadata()?.modified()?;
 
     let mut file = std::fs::OpenOptions::new()
         .create(false)
@@ -683,15 +682,13 @@ fn update_file(path: impl AsRef<SystemPath>, content: &str) -> anyhow::Result<()
     loop {
         file.sync_all()?;
 
-        let modified_time = filetime::FileTime::from_last_modification_time(&path.metadata()?);
-
-        if modified_time != last_modified_time {
+        if path.metadata()?.modified()? != last_modified_time {
             break Ok(());
         }
 
         std::thread::sleep(Duration::from_nanos(10));
 
-        filetime::set_file_handle_times(&file, None, Some(file_time_now()))?;
+        file.set_modified(SystemTime::now())?;
     }
 }
 
@@ -1717,7 +1714,7 @@ fn shared_script_search_paths_remain_watched_until_unused() -> anyhow::Result<()
     // Neither script uses this path now, so edits to it should no longer produce watch events.
     let changes = case.try_stop_watch(event_for_file("dependency.py"), Duration::from_millis(100));
 
-    assert_eq!(changes, Err(vec![]));
+    changes.expect_err("unexpected dependency.py event or rescan after removing the last user");
     Ok(())
 }
 
@@ -4151,10 +4148,9 @@ mod uv_metadata {
         Ok(())
     }
 
-    /// Installing the dependency with `uv pip install` clears the import-not-found diagnostic
-    /// and uv metadata warning without changing the project's manifest or lockfile.
+    /// Installing the dependency clears the import error without changing the manifest or lockfile.
     #[test]
-    fn uv_pip_install_clears_import_and_metadata_errors() -> anyhow::Result<()> {
+    fn uv_pip_install_clears_import_not_found() -> anyhow::Result<()> {
         let mut case = setup_uv(
             UseUv::On,
             &[
@@ -4192,7 +4188,6 @@ mod uv_metadata {
         // The optional dependency is resolved but not installed by setup's `uv sync`.
         assert_snapshot!(case.render_diagnostics(&case.db().check()), @"
         main.py:1:8: error[import-not-found] Cannot resolve imported module `dependency`
-        pyproject.toml: warning[project-manager] Failed to load uv dependency metadata: uv metadata has no module ownership or editable source paths
         ");
 
         // Installing a local package changes the environment without editing the project's
@@ -4204,10 +4199,9 @@ mod uv_metadata {
         Ok(())
     }
 
-    /// Uninstalling the dependency with `uv pip uninstall` reports an import-not-found
-    /// diagnostic and uv metadata warning without changing the project's manifest or lockfile.
+    /// Uninstalling the dependency makes the import fail without changing the manifest or lockfile.
     #[test]
-    fn uv_pip_uninstall_reports_import_and_metadata_errors() -> anyhow::Result<()> {
+    fn uv_pip_uninstall_reports_import_not_found() -> anyhow::Result<()> {
         let mut case = setup_uv(
             UseUv::On,
             &[
@@ -4249,7 +4243,6 @@ mod uv_metadata {
         apply_changes_and_synchronize_project(&mut case, &deleted)?;
         assert_snapshot!(case.render_diagnostics(&case.db().check()), @"
         main.py:1:8: error[import-not-found] Cannot resolve imported module `dependency`
-        pyproject.toml: warning[project-manager] Failed to load uv dependency metadata: uv metadata has no module ownership or editable source paths
         ");
         Ok(())
     }

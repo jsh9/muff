@@ -1441,7 +1441,9 @@ fn rule_category_selector_cli_preview_enabled() -> Result<()> {
     exit_code: 1
     ----- stdout -----
     test.py:1:1: assert: Use of `assert` detected
-    Found 1 error.
+    test.py:1:1: missing-copyright-notice: Missing copyright notice at top of file
+    test.py:1:1: undocumented-public-module: Missing docstring in public module
+    Found 3 errors.
 
     ----- stderr -----
     ");
@@ -3025,11 +3027,8 @@ fn add_noqa_invalid_script_metadata() -> Result<()> {
       Cause: invalid-script-metadata: invalid type: integer `42`, expected a string
      --> script.py:3:21
       |
-    2 | # /// script
     3 | # requires-python = 42
       |                     ^^
-    4 | # ///
-      |
     ");
 
     Ok(())
@@ -3056,11 +3055,8 @@ fn add_ignore_invalid_script_metadata() -> Result<()> {
       Cause: invalid-script-metadata: invalid type: integer `42`, expected a string
      --> script.py:3:21
       |
-    2 | # /// script
     3 | # requires-python = 42
       |                     ^^
-    4 | # ///
-      |
     ");
 
     Ok(())
@@ -4441,7 +4437,7 @@ fn script_with_tool_ruff_uses_inline_rules() -> Result<()> {
             r"
                 # /// script
                 # [tool.ruff.lint]
-                # ignore = ['F821']
+                # ignore = ['undefined-name']
                 # ///
                 print(missing)
             ",
@@ -4587,11 +4583,8 @@ fn invalid_script_python_requirement() -> Result<()> {
     ^^^^^^^
      --> script.py:4:21
       |
-    3 | # /// script
     4 | # requires-python = 'invalid'
       |                     ^^^^^^^^^
-    5 | # ///
-      |
 
     Found 1 error.
 
@@ -4928,11 +4921,8 @@ fn invalid_script_metadata_stdin() -> Result<()> {
     ^^^^^^^
      --> script.py:2:21
       |
-    1 | # /// script
     2 | # requires-python = 'invalid'
       |                     ^^^^^^^^^
-    3 | # ///
-      |
 
     Found 1 error.
 
@@ -5943,12 +5933,12 @@ fn default_rules() -> Result<()> {
     	unnecessary-literal-within-tuple-call (C409),
     	unnecessary-literal-within-list-call (C410),
     	unnecessary-list-call (C411),
-    	unnecessary-call-around-sorted (C413),
+    	unnecessary-list-call-around-sorted (C413),
     	unnecessary-double-cast-or-process (C414),
     	unnecessary-subscript-reversal (C415),
     	unnecessary-map (C417),
     	unnecessary-literal-within-dict-call (C418),
-    	unnecessary-comprehension-in-call (C419),
+    	unnecessary-comprehension-in-any-or-all (C419),
     	call-datetime-today (DTZ002),
     	call-datetime-utcnow (DTZ003),
     	call-datetime-utcfromtimestamp (DTZ004),
@@ -6351,6 +6341,63 @@ fn fix_redirected_selectors_with_rule_names() -> Result<()> {
 
     ----- stderr -----
     "
+    );
+
+    Ok(())
+}
+
+#[test]
+fn script_rule_selectors() -> Result<()> {
+    let test = CliTest::with_file(
+        "script.py",
+        r#"
+            # /// script
+            # [tool.ruff.lint]
+            # extend-select = ["renamed-rule", "rule-codes-in-selectors"]
+            # select = ["TCH", "F401"]
+            # ///
+            print("hello")
+        "#,
+    )?;
+
+    assert_cmd_snapshot!(
+        test.check_command()
+            .args(["--preview", "script.py"]),
+        @"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    script.py:5:14: renamed-rule: [*] Rule selector `TCH` redirects to `TC` in `lint.select`
+    script.py:5:21: rule-codes-in-selectors: [*] Rule code used instead of name in `lint.select`
+    Found 2 errors.
+    [*] 2 fixable with `--fix`.
+
+    ----- stderr -----
+    "
+    );
+
+    assert_cmd_snapshot!(
+        test.check_command()
+            .args(["--preview", "--diff", "script.py"]),
+        @r#"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    --- script.py
+    +++ script.py
+    @@ -2,6 +2,6 @@
+     # /// script
+     # [tool.ruff.lint]
+     # extend-select = ["renamed-rule", "rule-codes-in-selectors"]
+    -# select = ["TCH", "F401"]
+    +# select = ["TC", "unused-import"]
+     # ///
+     print("hello")
+
+    Would fix 2 errors.
+
+    ----- stderr -----
+    "#
     );
 
     Ok(())

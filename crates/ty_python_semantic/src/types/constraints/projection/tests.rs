@@ -6,8 +6,8 @@ use rustc_hash::FxHashSet;
 use ty_python_core::ProgramFile;
 
 use super::{
-    CandidateSearch, ProjectionError, ProjectionTypeBudget, SolutionBudget, SolutionLimits,
-    SolutionProjection,
+    CandidateSearch, ProjectionError, ProjectionTypeBudget, SolutionBudget, SolutionCache,
+    SolutionContext, SolutionProjection,
 };
 use crate::db::tests::{TestDb, setup_db};
 use crate::place::global_symbol;
@@ -612,7 +612,7 @@ fn unspecialized_phantom_argument_respects_the_evidence_policy() -> anyhow::Resu
             &env,
             set,
             inferable,
-            SolutionLimits::unbounded(build.budget),
+            SolutionContext::unbounded(build.budget, &SolutionCache::default()),
             policy,
             CandidateSearch::All(ReportDiagnostics::Yes),
         )
@@ -1167,6 +1167,7 @@ class E: ...
         let paths = CandidateSolutions::Constrained(
             alternatives
                 .map(|ty| CandidateSolution {
+                    dependencies: Box::new([]),
                     typevars: Box::new([CandidateTypeVarSolution::from_equivalence(
                         t, ty, inferable,
                     )]) as Box<[_]>,
@@ -1177,6 +1178,8 @@ class E: ...
 
         assert_eq!(
             paths.try_fold_with(
+                db,
+                &env,
                 |_, bound| CandidateSolutions::default_solve(db, &env, &builder, bound),
                 Type::object(),
                 &mut ProjectionTypeBudget::new(7),

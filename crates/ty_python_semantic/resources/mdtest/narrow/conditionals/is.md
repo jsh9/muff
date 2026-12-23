@@ -236,6 +236,50 @@ def bounded_type_variable(value: object, other: BoundedT) -> BoundedT:
 reveal_type(bounded_type_variable(1, UserId(1)))  # revealed: UserId
 ```
 
+## `is` with `type[T]` and a bounded type variable
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+For a union of final classes, identity checks can exclude every class allowed by the bound:
+
+```py
+from typing import final
+
+@final
+class A:
+    value: int = 0
+
+@final
+class B: ...
+
+type EitherAOrB = A | B
+
+def _[T: EitherAOrB](cls: type[T]):
+    if cls is A:
+        return
+    reveal_type(cls)  # revealed: type[T@_] & ~<class 'A'>
+
+    if cls is B:
+        return
+    reveal_type(cls)  # revealed: Never
+```
+
+`A` satisfies `HasValue` without inheriting from it, so this `if` branch is reachable:
+
+```py
+from typing import Protocol
+
+class HasValue(Protocol):
+    value: int
+
+def _[T: HasValue](cls: type[T]):
+    if cls is A:
+        reveal_type(cls)  # revealed: type[T@_] & <class 'A'>
+```
+
 ## `is` with constrained type variables
 
 Identity transfers a constrained type variable's possible runtime types without transferring any
@@ -254,6 +298,11 @@ def constrained_type_variable(value: object, other: TaggedChoice) -> None:
 ```
 
 ## Narrowing tagged unions of nominal classes by attribute identity
+
+```toml
+[environment]
+python-version = "3.12"
+```
 
 ```py
 from dataclasses import dataclass
@@ -294,6 +343,14 @@ def boolean_tags(value: Foo | Bar):
         reveal_type(value)  # revealed: Bar
 
 def ambiguous_tag(value: Foo | Bar | UnknownTag):
+    if value.tag is True:
+        reveal_type(value)  # revealed: Bar | UnknownTag
+    else:
+        reveal_type(value)  # revealed: Foo | UnknownTag
+
+type KnownTags = Foo | Bar
+
+def nested_alias(value: KnownTags | UnknownTag):
     if value.tag is True:
         reveal_type(value)  # revealed: Bar | UnknownTag
     else:

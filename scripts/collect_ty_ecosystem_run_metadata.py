@@ -8,7 +8,6 @@
 # no-build = true
 # exclude-newer = "P7D"
 # require-build-hashes = true
-# preview-features = ["build-dependency-hashes", "missing-exclude-newer-package-lock"]
 # ///
 
 """Collect exact ecosystem-run inputs and preserve evidence for runtime inspection."""
@@ -398,7 +397,7 @@ def render_metadata(metadata: dict[str, Any]) -> str:
 
 def write_metadata(metadata: dict[str, Any], output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_metadata(metadata))
+    output.write_text(render_metadata(metadata), encoding="utf-8")
 
 
 def main() -> None:

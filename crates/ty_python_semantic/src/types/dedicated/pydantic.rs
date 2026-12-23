@@ -640,7 +640,7 @@ pub(in crate::types) fn setattr_behavior(
     ty: Type<'_>,
     attribute: &str,
 ) -> Option<SetAttrBehavior> {
-    let (class, _) = ty
+    let class = ty
         .nominal_class(db, env)
         .and_then(|class| class.static_class_literal(db))?;
     let field_policy = CodeGeneratorKind::from_class(db, class.into())?;
@@ -682,7 +682,7 @@ pub(in crate::types) fn uses_base_model_setattr<'db>(
             continue;
         }
         let base_class = base.into_class()?;
-        let (base, _) = base_class.static_class_literal(db)?;
+        let base = base_class.static_class_literal(db)?;
         if base.is_known(db, KnownClass::PydanticBaseModel) {
             return Some(true);
         }
@@ -756,7 +756,6 @@ pub(in crate::types) fn extend_settings_constructor_parameters<'db>(
         .iter_mro(db, None)
         .filter_map(ClassBase::into_class)
         .filter_map(|base| base.static_class_literal(db))
-        .map(|(base, _)| base)
         .find(|base| base.is_known(db, KnownClass::PydanticBaseSettings))
     else {
         return;
@@ -829,7 +828,7 @@ fn model_config<'db>(db: &'db dyn Db, class: StaticClassLiteral<'db>) -> ModelCo
 
 fn inherited_model_config(db: &dyn Db, class: StaticClassLiteral<'_>) -> Option<ModelConfig> {
     for base in class.iter_mro(db, None).filter_map(ClassBase::into_class) {
-        let Some((base, _)) = base.static_class_literal(db) else {
+        let Some(base) = base.static_class_literal(db) else {
             return Some(ModelConfig::unknown());
         };
         if let Some(config) = own_model_config(db, base) {
@@ -1076,7 +1075,7 @@ pub(in crate::types) fn fields_with_raw_input_validators<'db>(
         if base.is_known(db, KnownClass::PydanticBaseModel) {
             break;
         }
-        let Some((base, _)) = base.static_class_literal(db) else {
+        let Some(base) = base.static_class_literal(db) else {
             continue;
         };
         let body_scope = base.body_scope(db);
@@ -1245,9 +1244,13 @@ fn lax_input_type_impl<'db>(
             KnownClass::List
                 | KnownClass::Set
                 | KnownClass::FrozenSet
+                | KnownClass::AbstractSet
+                | KnownClass::MutableSet
                 | KnownClass::Deque
                 | KnownClass::Sequence
+                | KnownClass::MutableSequence
                 | KnownClass::Iterable
+                | KnownClass::Generator
                 | KnownClass::Tuple
         )
     ) {
@@ -1263,7 +1266,16 @@ fn lax_input_type_impl<'db>(
         return KnownClass::Iterable.to_specialized_instance(db, env, &[element_type]);
     }
 
-    if matches!(known_class, Some(KnownClass::Dict | KnownClass::Mapping)) {
+    if matches!(
+        known_class,
+        Some(
+            KnownClass::Dict
+                | KnownClass::Mapping
+                | KnownClass::MutableMapping
+                | KnownClass::OrderedDict
+                | KnownClass::DefaultDict
+        )
+    ) {
         let Some(specialization) = known_class
             .and_then(|known_class| field_type.known_specialization(db, env, known_class))
         else {
@@ -1352,7 +1364,7 @@ fn root_model_input_type<'db>(
 ) -> Option<Type<'db>> {
     let (class, specialization) = field_type
         .nominal_class(db, env)?
-        .static_class_literal(db)?;
+        .static_class_literal_and_specialization(db)?;
     if !is_root_model(db, class) {
         return None;
     }
@@ -1394,7 +1406,7 @@ fn model_input_type<'db>(
     env: &ProgramEnvironment<'db>,
     field_type: Type<'db>,
 ) -> Option<Type<'db>> {
-    let (class, _) = field_type
+    let class = field_type
         .nominal_class(db, env)?
         .static_class_literal(db)?;
     if !is_model(db, class) || is_root_model(db, class) {
@@ -1429,7 +1441,7 @@ fn instance_symbol<'db>(
     env: &ProgramEnvironment<'db>,
     ty: Type<'db>,
 ) -> Option<(KnownModule, &'db str, StaticClassLiteral<'db>)> {
-    let class = ty.nominal_class(db, env)?.class_literal(db).as_static()?;
+    let class = ty.nominal_class(db, env)?.static_class_literal(db)?;
     let module = file_to_module(db, class.program_file(db).resolver_file(db))?.known(db)?;
     Some((module, class.name(db).as_str(), class))
 }
@@ -1449,8 +1461,9 @@ fn lax_alias<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, name: &str) ->
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModelInitBehavior {
-    /// The model inherits Pydantic's ordinary `BaseModel` initializer.
-    BaseModel,
+    /// A model that inherits Pydantic's ordinary `BaseModel.__init__` function, or has a
+    /// constructor that acts like `BaseModel.__init__` with respect to extra keyword arguments.
+    BaseModelLike,
     /// The model inherits `BaseSettings.__init__`, which accepts settings control parameters
     /// such as `_env_file` as well as model fields. The model's `extra` configuration determines
     /// whether other keyword arguments are stored, discarded, or rejected.
@@ -1468,19 +1481,15 @@ fn model_init_behavior(db: &dyn Db, class: StaticClassLiteral<'_>) -> ModelInitB
         .iter_mro(db, None)
         .filter_map(ClassBase::into_class)
         .filter_map(|base| base.static_class_literal(db))
-        .map(|(base, _)| base)
     {
-        if base.is_known(db, KnownClass::PydanticBaseModel) {
-            return ModelInitBehavior::BaseModel;
-        }
-
-        if base.is_known(db, KnownClass::PydanticBaseSettings) {
-            return ModelInitBehavior::BaseSettings;
-        }
-
-        // Root models use variadic keywords for specialized inputs, not arbitrary extras.
-        if base.is_known(db, KnownClass::PydanticRootModel) {
-            return ModelInitBehavior::Other;
+        match base.known(db) {
+            Some(KnownClass::PydanticBaseModel | KnownClass::SqlModelSqlModel) => {
+                return ModelInitBehavior::BaseModelLike;
+            }
+            Some(KnownClass::PydanticBaseSettings) => return ModelInitBehavior::BaseSettings,
+            // Root models use variadic keywords for specialized inputs, not arbitrary extras.
+            Some(KnownClass::PydanticRootModel) => return ModelInitBehavior::Other,
+            _ => {}
         }
 
         let init = class_member(db, base.body_scope(db), "__init__");
@@ -1524,13 +1533,13 @@ pub(in crate::types) fn model_init_accepts_extra(
     metadata.accepts_extra(db)
         && matches!(
             model_init_behavior(db, class),
-            ModelInitBehavior::BaseModel
+            ModelInitBehavior::BaseModelLike
                 | ModelInitBehavior::BaseSettings
                 | ModelInitBehavior::CustomVariadic
         )
 }
 
-/// Return `true` if extra keywords passed to `class` are silently discarded by Pydantic.
+/// Return `true` if the initializer of `class` silently discards extra keywords.
 fn model_init_discards_extra(
     db: &dyn Db,
     class: StaticClassLiteral<'_>,
@@ -1539,11 +1548,11 @@ fn model_init_discards_extra(
     metadata.discards_extra(db)
         && matches!(
             model_init_behavior(db, class),
-            ModelInitBehavior::BaseModel | ModelInitBehavior::BaseSettings
+            ModelInitBehavior::BaseModelLike | ModelInitBehavior::BaseSettings
         )
 }
 
-/// Report keyword arguments that the Pydantic model constructor silently discards.
+/// Report keyword arguments that the model constructor silently discards.
 pub(in crate::types) fn report_discarded_extra_arguments<'db>(
     context: &InferContext<'db, '_>,
     class: ClassType<'db>,
@@ -1555,7 +1564,7 @@ pub(in crate::types) fn report_discarded_extra_arguments<'db>(
     }
 
     let db = context.db();
-    let Some((class, _)) = class.static_class_literal(db) else {
+    let Some(class) = class.static_class_literal(db) else {
         return;
     };
     let Some(metadata) = CodeGeneratorKind::from_class(db, class.into())

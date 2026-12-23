@@ -8,7 +8,6 @@
 # no-build = true
 # exclude-newer = "P7D"
 # require-build-hashes = true
-# preview-features = ["build-dependency-hashes", "missing-exclude-newer-package-lock"]
 # ///
 
 """Check code snippets in docs are formatted by Ruff."""
@@ -215,7 +214,7 @@ def format_file(file: Path, error_known: bool, args: argparse.Namespace) -> int:
 
     Returns the exit code for the script.
     """
-    with file.open() as f:
+    with file.open(encoding="utf-8") as f:
         contents = f.read()
 
     if file.parent.name == "rules":
@@ -224,9 +223,14 @@ def format_file(file: Path, error_known: bool, args: argparse.Namespace) -> int:
             print(f"Docs for `{file.name}` are missing the `What it does` section.")
             return 1
 
-        # Check contents contains "Why is this bad?" section
-        if "## Why is this bad?" not in contents:
-            print(f"Docs for `{file.name}` are missing the `Why is this bad?` section.")
+        # Check contents contains "Why is this bad?" or "Why restrict this?" sections
+        if (
+            "## Why is this bad?" not in contents
+            and "## Why restrict this?" not in contents
+        ):
+            print(
+                f"Docs for `{file.name}` are missing the `Why is this bad?` or `Why restrict this?` section."
+            )
             return 1
 
     # Remove everything before the first example
@@ -278,7 +282,7 @@ def find_backticked_shortcut_links(
     See explanation at #16010.
     """
 
-    with path.open() as file:
+    with path.open(encoding="utf-8") as file:
         contents = file.read()
 
     broken_link_names: set[str] = set()

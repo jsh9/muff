@@ -40,7 +40,7 @@ char_str = { workspace = true, features = ["get-size", "serde"] }
 colored = { workspace = true }
 compact_str = { workspace = true, features = ["serde"] }
 crossbeam = { workspace = true }
-get-size2 = { workspace = true, features = ["ordermap"] }
+get-size2 = { workspace = true, features = ["ordermap", "parking_lot"] }
 globset = { workspace = true }
 notify = { workspace = true }
 ordermap = { workspace = true, features = ["serde"] }
@@ -52,7 +52,7 @@ regex-automata = { workspace = true }
 rustc-hash = { workspace = true }
 salsa = { workspace = true }
 schemars = { workspace = true, optional = true }
-serde = { workspace = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 shellexpand = { workspace = true }
 similar = { workspace = true }

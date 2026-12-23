@@ -459,7 +459,7 @@ reveal_type(ListOrTuple)  # revealed: <types.UnionType special-form 'list[T@List
 reveal_type(ListOrTupleLegacy)
 reveal_type(MyCallable)  # revealed: <Callable special-form '(**P@MyCallable) -> T@MyCallable'>
 reveal_type(AnnotatedType)  # revealed: <special-form 'typing.Annotated[T@AnnotatedType, <metadata>]'>
-reveal_type(TransparentAlias)  # revealed: TypeVar
+reveal_type(TransparentAlias)  # revealed: <TypeVar instance 'T'>
 reveal_type(MyOptional)  # revealed: <types.UnionType special-form 'T@MyOptional | None'>
 
 def _(
@@ -3926,4 +3926,25 @@ A = list["A | Not[A]"]
 
 def f(x: A):
     reveal_type(x[0])  # revealed: object
+```
+
+### Implicit aliases forwarding to each other across modules
+
+Using the local alias in an annotation diagnoses the circular definition in that module.
+
+`left.py`:
+
+```py
+from right import B
+
+A = B  # error: [cyclic-type-alias-definition]
+x: A
+```
+
+`right.py`:
+
+```py
+from left import A
+
+B = A
 ```

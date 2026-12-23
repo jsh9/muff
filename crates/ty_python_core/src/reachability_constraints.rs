@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use ruff_index::Idx;
 use rustc_hash::FxHashMap;
 
-use crate::interned_nodes::{BinaryConstraintCache, ConstraintId, InternedNodes};
+use crate::interned_nodes::{BinaryConstraintCache, ConstraintId, DecisionDiagram, InternedNodes};
 use crate::narrowing_constraints::{NarrowingConstraintsBuilder, ScopedNarrowingConstraint};
 use crate::predicate::ScopedPredicateId;
 use crate::rank::RankBitBox;
@@ -196,7 +196,18 @@ impl ReachabilityConstraintsBuilder {
         self.interiors.len() >= MAX_INTERIOR_NODES
     }
 
-    pub(crate) fn build(self) -> ReachabilityConstraints {
+    pub(crate) fn build(mut self) -> ReachabilityConstraints {
+        // Children are interned before their parent. Visiting parents in reverse ID order
+        // propagates the retained roots to every descendant before compaction.
+        for index in (0..self.interiors.len()).rev() {
+            let id = ScopedReachabilityConstraintId::new(index);
+            if self.interiors.is_used(id) {
+                let node = self.interiors[id];
+                self.mark_used(node.if_true);
+                self.mark_used(node.if_ambiguous);
+                self.mark_used(node.if_false);
+            }
+        }
         let (used_interiors, used_indices) = self.interiors.into_used_nodes();
         ReachabilityConstraints {
             used_interiors,
@@ -208,11 +219,8 @@ impl ReachabilityConstraintsBuilder {
     /// only calculated for intermediate values, and which don't need to be included in the final
     /// built result.
     pub(crate) fn mark_used(&mut self, node: ScopedReachabilityConstraintId) {
-        if !node.is_terminal() && self.interiors.mark_used(node) {
-            let node = self.interiors[node];
-            self.mark_used(node.if_true);
-            self.mark_used(node.if_ambiguous);
-            self.mark_used(node.if_false);
+        if !node.is_terminal() {
+            self.interiors.mark_used(node);
         }
     }
 
@@ -384,7 +392,7 @@ impl ReachabilityConstraintsBuilder {
             return *cached;
         }
 
-        if self.interiors.len() >= MAX_INTERIOR_NODES {
+        if self.is_saturated() {
             return AMBIGUOUS;
         }
 
@@ -432,7 +440,7 @@ impl ReachabilityConstraintsBuilder {
         a: ScopedReachabilityConstraintId,
         b: ScopedReachabilityConstraintId,
     ) -> ScopedReachabilityConstraintId {
-        if self.interiors.len() >= MAX_INTERIOR_NODES {
+        if self.is_saturated() {
             return AMBIGUOUS;
         }
 
@@ -513,7 +521,7 @@ impl ReachabilityConstraintsBuilder {
         a: ScopedReachabilityConstraintId,
         b: ScopedReachabilityConstraintId,
     ) -> ScopedReachabilityConstraintId {
-        if self.interiors.len() >= MAX_INTERIOR_NODES {
+        if self.is_saturated() {
             return AMBIGUOUS;
         }
 
@@ -562,5 +570,88 @@ impl ReachabilityConstraintsBuilder {
         });
         self.and_cache.insert(a, b, result);
         result
+    }
+}
+
+impl DecisionDiagram for ReachabilityConstraintsBuilder {
+    type Id = ScopedReachabilityConstraintId;
+
+    fn decision(&self, id: Self::Id) -> Option<(ScopedPredicateId, [Self::Id; 3])> {
+        (!id.is_terminal()).then(|| {
+            let node = self.interiors[id];
+            (node.atom, [node.if_true, node.if_ambiguous, node.if_false])
+        })
+    }
+
+    fn select(&mut self, id: Self::Id, value: bool) -> Self::Id {
+        let node = self.interiors[id];
+        if value { node.if_true } else { node.if_false }
+    }
+
+    fn rebuild(
+        &mut self,
+        atom: ScopedPredicateId,
+        [if_true, if_ambiguous, if_false]: [Self::Id; 3],
+    ) -> Self::Id {
+        if self.is_saturated() {
+            return AMBIGUOUS;
+        }
+        self.add_interior(InteriorNode {
+            atom,
+            if_true,
+            if_ambiguous,
+            if_false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interned_nodes::ConstraintRestriction;
+
+    #[test]
+    fn restriction_selects_only_the_known_branch() {
+        let mut builder = ReachabilityConstraintsBuilder::default();
+        let [a, b, c] = [0, 1, 2].map(|i| builder.add_atom(ScopedPredicateId::new(i)));
+        let a_or_b = builder.add_or_constraint(a, b);
+        let formula = builder.add_and_constraint(a_or_b, c);
+        let a_and_c = builder.add_and_constraint(a, c);
+
+        for (value, expected) in [(true, c), (false, a_and_c)] {
+            let mut restriction = ConstraintRestriction::new(ScopedPredicateId::new(1), value);
+            assert_eq!(restriction.apply(&mut builder, formula), expected);
+        }
+    }
+
+    #[test]
+    fn compaction_retains_descendants_in_all_three_branches() {
+        let mut builder = ReachabilityConstraintsBuilder::default();
+        let [unused, a, b, c, d] =
+            [0, 1, 2, 3, 4].map(|i| builder.add_atom(ScopedPredicateId::new(i)));
+        // Put the parent and its children in different words of the used-node bitset.
+        for i in 7..7 + crate::rank::CHUNK_SIZE {
+            builder.add_atom(ScopedPredicateId::new(i));
+        }
+        let branch = builder.add_interior(InteriorNode {
+            atom: ScopedPredicateId::new(5),
+            if_true: a,
+            if_ambiguous: b,
+            if_false: c,
+        });
+        let root = builder.add_interior(InteriorNode {
+            atom: ScopedPredicateId::new(6),
+            if_true: d,
+            if_ambiguous: branch,
+            if_false: a,
+        });
+        let retained = [a, b, c, d, branch, root];
+        let expected = retained.map(|id| builder.interiors[id]);
+        builder.mark_used(root);
+
+        let graph = builder.build();
+        assert_eq!(graph.used_interiors.len(), retained.len());
+        assert_eq!(retained.map(|id| graph.get_interior_node(id)), expected);
+        assert!(!graph.used_indices.unwrap().get_bit(unused.index()).unwrap());
     }
 }

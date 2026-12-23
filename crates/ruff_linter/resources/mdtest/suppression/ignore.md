@@ -47,7 +47,7 @@ Diagnostics with empty ranges should also be suppressible, as with `noqa`.
 select = ["W292"]
 ```
 
-```py
+```py {data-mdtest-trailing-newline="false"}
 suppressed = 1  # ruff:ignore[W292]
 ```
 
@@ -817,6 +817,31 @@ help: Remove unused suppression
   |
 ```
 
+## `unused-suppression-comment` in a file with a parse error
+
+The missing colon prevents AST-based rules like `F401` from running, so all three `F401`
+suppressions appear unused. Removing them would expose three unused import diagnostics as soon
+as the colon is restored. Checking whether `XYZ999` is a known rule only requires the comment text.
+
+```toml
+[lint]
+select = ["F401", "RUF100", "RUF102"]
+```
+
+```py
+# error: [unknown-rule-in-suppression-comment] "XYZ999"
+import os  # ruff: ignore[F401, XYZ999]
+import sys  # noqa: F401
+
+# ruff: disable[F401]
+import math
+# ruff: enable[F401]
+
+# error: [invalid-syntax]
+def broken()
+    pass
+```
+
 ## `unknown-rule-in-suppression-comment`
 
 ```toml
@@ -941,7 +966,6 @@ help: Remove suppression comment
   |
 note: This is an unsafe fix and may change runtime behavior
 
-
 error[RUF103]: Invalid suppression comment: missing comma between codes
  --> src/mdtest_snippet.py:4:27
   |
@@ -1001,7 +1025,6 @@ help: Remove unused suppression
 3 |
   |
 note: This is an unsafe fix and may change runtime behavior
-
 
 error[RUF100]: Unused suppression (non-enabled: `F401`)
  --> src/mdtest_snippet.py:5:21
