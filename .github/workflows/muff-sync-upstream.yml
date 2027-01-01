@@ -1,25 +1,30 @@
-# Open a pull request that merges each new Ruff release into Muff.
+# Merge each new Ruff release into Muff, and open a pull request that releases it.
 #
 # This workflow is specific to the Muff fork. Every day, it compares Muff's version (in
-# `pyproject.toml`) with Ruff's latest release. If Ruff is newer, `.github/muff-sync-upstream.sh`
-# merges Ruff's release tag into a new branch, `muff-sync/ruff-<version>`, and opens a pull request.
-# The script resolves the conflicts that come up in every release:
+# `pyproject.toml`) with Ruff's latest release. If Ruff is newer, `.github/muff-sync-upstream.sh`:
 #
-# - `pyproject.toml`: Ruff bumps the version right below the package name, which Muff changes.
-# - Ruff's workflows: they need Astral's paid runners, so Muff deletes them, and the script removes
-#   any that the merge would add back. Only workflows named `muff-*` are kept.
+# 1. Merges Ruff's release tag into `main` and pushes it, without a pull request. Muff's version
+#    stays the same, so this does not release anything. Ruff's workflows need Astral's paid runners,
+#    so the merge leaves them out. Only workflows named `muff-*` are kept.
+# 2. Opens a pull request from `muff-release/<version>` that sets the new version. Because `main`
+#    already has Ruff's changes, the pull request only shows Muff's own.
 #
-# Any other conflict is committed with its conflict markers, and the pull request is opened as a
-# draft that lists the files to fix. The script also checks that the merge kept Muff's own changes.
+# If Ruff changed the same code as Muff, `main` gets Ruff's version of those files, and the pull
+# request puts Muff's changes back. It is then opened as a draft that lists the files to fix, usually
+# because they contain conflict markers. Until it is merged, `main` is missing those changes. Two
+# things follow from that:
+#
+# - The `[muff] Release` run for the push to `main` may fail, because it tests Muff's changes. It
+#   does not release anything, so this failure is harmless.
+# - Newer Ruff releases are only merged once the release pull request has been merged and released.
 #
 # The pull request runs `[muff] Release` as a dry run, which builds and tests Muff on every
-# platform. Merging the pull request with a merge commit releases the new version (see
-# `muff-release.yml`).
+# platform. Merging it releases the new version (see `muff-release.yml`).
 #
 # `MUFF_AUTOMATION_TOKEN` is a fine-grained personal access token with access to `jsh9/muff` and
 # `jsh9/muff-pre-commit`, and read and write permissions for contents, pull requests, workflows,
 # and actions. `GITHUB_TOKEN` is not enough, because it cannot push commits that change
-# `.github/workflows/` (merges of Ruff releases usually do), and pull requests that it opens do not
+# `.github/workflows/` (Ruff releases usually do), and pull requests that it opens do not
 # start other workflows. `muff-release.yml` uses the same token to update muff-pre-commit.
 name: "[muff] Sync with Ruff"
 
@@ -33,7 +38,7 @@ on:
         type: string
         default: ""
       dry-run:
-        description: "Only merge in the runner and show the pull request; do not push or open it"
+        description: "Only merge in the runner and show the pull request; do not push or open anything"
         type: boolean
         default: false
 
@@ -45,7 +50,7 @@ permissions: {}
 
 jobs:
   sync:
-    # The sync branch starts from the checked-out commit, so it must be `main`.
+    # The script merges into the checked-out commit and pushes it to `main`.
     if: ${{ github.repository == 'jsh9/muff' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -55,7 +60,7 @@ jobs:
           # The merge needs the full history to find the last Ruff release that Muff merged.
           fetch-depth: 0
           token: ${{ secrets.MUFF_AUTOMATION_TOKEN }}
-          # The sync script pushes the branch with this token. Nothing else runs in this job.
+          # The sync script pushes with this token. Nothing else runs in this job.
           persist-credentials: true # zizmor: ignore[artipacked]
       - name: "Configure Git"
         run: |
