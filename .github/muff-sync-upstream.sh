@@ -207,6 +207,9 @@ git add pyproject.toml
 
 # Other conflicts: take Ruff's version for `main`, and keep the version with both sides for the
 # pull request.
+#
+# `git diff` runs at the same time as the loop. Without `diff.autoRefreshIndex=false`, it can lock the
+# index while the loop changes it, which makes the script fail at random.
 restore=()
 while IFS= read -r -d '' path; do
   stages="$(git ls-files --unmerged -- "${path}" | cut -f 1 | cut -d ' ' -f 3 | tr -d '\n')"
@@ -230,7 +233,7 @@ while IFS= read -r -d '' path; do
   else
     git rm --quiet --force -- "${path}"
   fi
-done < <(git diff -z --name-only --diff-filter=U)
+done < <(git -c diff.autoRefreshIndex=false diff -z --name-only --diff-filter=U)
 
 # Ruff's workflows need Astral's paid runners, so Muff deletes them. Remove the ones that the merge
 # adds back. `--force`, because the merge has staged changes to these files.
