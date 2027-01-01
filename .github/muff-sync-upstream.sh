@@ -138,6 +138,10 @@ fi
 # and its pull request has not been merged yet. Don't merge another Ruff release before that:
 # `main` may be missing Muff's changes, which only that pull request puts back.
 merged_version="$(version_in crates/ruff/Cargo.toml)"
+if [[ ! "${merged_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "::error::Could not read the version of Ruff that \`main\` contains from crates/ruff/Cargo.toml."
+  exit 1
+fi
 if is_newer "${merged_version}" "${muff_version}"; then
   branch="muff-release/${merged_version}"
   state="$(gh pr list --repo "${muff_repo}" --head "${branch}" --state all --limit 1 \
@@ -148,10 +152,17 @@ if is_newer "${merged_version}" "${muff_version}"; then
     echo "Branch ${branch} has no pull request yet, because an earlier run could not open it."
     open_pull_request "${merged_version}" "$(git merge-base HEAD FETCH_HEAD)" "$(git rev-parse FETCH_HEAD)"
   else
-    echo "::error::\`main\` contains Ruff ${merged_version}, but the pull request that releases it (${branch}) was closed or its branch was deleted. Reopen and merge it, or set the version in pyproject.toml to ${merged_version} by hand after checking that Muff's changes are all in \`main\`."
+    echo "::error::\`main\` contains Ruff ${merged_version}, but Muff is still at ${muff_version} and there is no open pull request from ${branch} that releases it. Reopen and merge that pull request, or set the version in pyproject.toml to ${merged_version} by hand after checking that Muff's changes are all in \`main\`."
     exit 1
   fi
   exit 0
+fi
+
+# If the last release failed, `main` has to stay as it is, so that it can still be released.
+released_tag="$(git ls-remote origin "refs/tags/${muff_version}")"
+if [[ -z "${released_tag}" ]]; then
+  echo "::error::Muff ${muff_version} has not been released yet. Finish that release before merging Ruff ${version}."
+  exit 1
 fi
 
 echo "Merging Ruff ${version} into Muff ${muff_version}."
@@ -180,7 +191,8 @@ work_dir="$(mktemp -d)"
 # changes, so Git always sees a conflict. Merge the file again with Ruff's old name and version on
 # Muff's side, and then put Muff's name and old version back.
 set_name_and_version() {
-  sed -e "s/^name = \".*\"\$/name = \"$1\"/" -e "s/^version = \".*\"\$/version = \"$2\"/"
+  sed -e "/^\[project\]\$/,/^\[/ s/^name = \".*\"\$/name = \"$1\"/" \
+    -e "/^\[project\]\$/,/^\[/ s/^version = \".*\"\$/version = \"$2\"/"
 }
 git show "${base_commit}:pyproject.toml" > "${work_dir}/base"
 git show "${ruff_commit}:pyproject.toml" > "${work_dir}/theirs"
@@ -199,8 +211,14 @@ restore=()
 while IFS= read -r -d '' path; do
   stages="$(git ls-files --unmerged -- "${path}" | cut -f 1 | cut -d ' ' -f 3 | tr -d '\n')"
   if [[ "${stages}" != *2* ]]; then
-    # Muff deleted this file (for example, one of Ruff's workflows), so it stays deleted.
-    git rm --quiet --force -- "${path}"
+    # Muff does not have this file. If it is one of Ruff's workflows, Muff deleted it, and it stays
+    # deleted. Otherwise, Ruff moved it out of the deleted workflows, so take it.
+    if [[ "${path}" == .github/workflows/* || "${stages}" != *3* ]]; then
+      git rm --quiet --force -- "${path}"
+    else
+      git checkout --quiet --theirs -- "${path}"
+      git add -- "${path}"
+    fi
     continue
   fi
   mkdir -p "${work_dir}/restore/$(dirname "${path}")"

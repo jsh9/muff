@@ -21,8 +21,8 @@
 #
 # 1. `plan` checks the version and that the run is on `main`. A push whose version has already
 #    been released stops here without an error. Otherwise, `plan` fails right away if the tag
-#    already exists, the version is already on PyPI, or the Ruff release with the same version
-#    is not in the history of the commit being released.
+#    already exists, the version is already on PyPI, the commit contains a different Ruff version,
+#    or the Ruff release with the same version is not in the history of the commit being released.
 # 2. `sdist` and `build` build and test the sdist, wheels, and standalone binaries.
 # 3. `github-release` uploads everything to a *draft* GitHub release.
 # 4. `pypi-publish` publishes the sdist and wheels to PyPI.
@@ -179,6 +179,14 @@ jobs:
             elif [[ "${ancestry}" != "ahead" && "${ancestry}" != "identical" ]]; then
               problems+=("Ruff ${ruff_version} (${ruff_commit}) is not in the history of ${GITHUB_SHA}. Merge the Ruff ${ruff_version} tag with a merge commit first.")
             fi
+          fi
+
+          # `[muff] Sync with Ruff` merges a Ruff release into `main` before Muff's version changes. In
+          # between, `main` must not be released under the old version: it contains a newer Ruff and may
+          # be missing some of Muff's changes.
+          crate_version="$(python -c 'import tomllib; print(tomllib.load(open("crates/ruff/Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "${version}" != "${crate_version}" && "${version}" != "${crate_version}".* ]]; then
+            problems+=("This commit contains Ruff ${crate_version}, so it cannot be released as Muff ${version}.")
           fi
 
           release="false"

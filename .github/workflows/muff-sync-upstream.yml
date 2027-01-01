@@ -10,9 +10,13 @@
 #    already has Ruff's changes, the pull request only shows Muff's own.
 #
 # If Ruff changed the same code as Muff, `main` gets Ruff's version of those files, and the pull
-# request puts Muff's changes back. It then contains conflict markers to fix, and is opened as a
-# draft. Until it is merged, `main` is missing those changes. For that reason, newer Ruff releases
-# are only merged once the open release pull request has been merged.
+# request puts Muff's changes back. It is then opened as a draft that lists the files to fix, usually
+# because they contain conflict markers. Until it is merged, `main` is missing those changes. Two
+# things follow from that:
+#
+# - The `[muff] Release` run for the push to `main` may fail, because it tests Muff's changes. It
+#   does not release anything, so this failure is harmless.
+# - Newer Ruff releases are only merged once the release pull request has been merged and released.
 #
 # The pull request runs `[muff] Release` as a dry run, which builds and tests Muff on every
 # platform. Merging it releases the new version (see `muff-release.yml`).
