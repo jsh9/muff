@@ -80,6 +80,40 @@ def bindings_absorbed[T, U, X]() -> None:
     reveal_type(constraints.solutions(inferable=tuple[T, U, X]))
 ```
 
+## Declared choices keep their order across alternatives
+
+Even if we try `str` first on one path, the path that admits both choices should still yield `int`
+before `str`.
+
+```py
+from ty_extensions._internal import ConstraintSet
+
+def choices[V: (int, bytes), T: (bytes, int, str), U: (int, str, None)]() -> None:
+    both = ConstraintSet.upper_bound(T, int | str)
+    narrow = ConstraintSet.upper_bound(T, str)
+
+    # revealed: tuple[Solution[T=int], Solution[T=str], Solution[T=str]]
+    reveal_type((both | narrow).solutions(inferable=tuple[T]))
+    # revealed: tuple[Solution[T=str], Solution[T=int], Solution[T=str]]
+    reveal_type((narrow | both).solutions(inferable=tuple[T]))
+
+    # Checking why V fails on another path should preserve the order of the four (T, U) pairs.
+    pairs = ConstraintSet.upper_bound(V, int) & both & ConstraintSet.upper_bound(U, int | str)
+    rejected = ConstraintSet.upper_bound(V, str)
+    # revealed: tuple[Solution[T=int], Solution[T=int], Solution[T=str], Solution[T=str]]
+    reveal_type((pairs | rejected).solutions_for(T, inferable=tuple[T, U, V]))
+
+    # Including None in U's choices prevents a family solution, but U ≤ int | str rules it out.
+    # With T ≤ U, only the two matching pairs remain in either order of the alternatives.
+    linked = pairs & ConstraintSet.upper_bound(T, U)
+    # revealed: tuple[Solution[V=int, T=int, U=int], Solution[V=int, T=str, U=str]]
+    reveal_type(linked.solutions(inferable=tuple[T, U, V]))
+    # revealed: tuple[Solution[V=int, T=int, U=int], Solution[V=int, T=str, U=str]]
+    reveal_type((linked | rejected).solutions(inferable=tuple[T, U, V]))
+    # revealed: tuple[Solution[V=int, T=int, U=int], Solution[V=int, T=str, U=str]]
+    reveal_type((rejected | linked).solutions(inferable=tuple[T, U, V]))
+```
+
 ## Nested transitive constraints and an unrelated alternative
 
 In `((T ≤ list[U]) ∧ (U ≤ int) ∧ (list[int] ≤ T)) | (bytes ≤ V)`, the two sides of the union are
@@ -513,4 +547,45 @@ def bounded[A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, X]() -> None:
     # Finding one witness for the choices alone does not require exploring every combination.
     # revealed: Literal[False]
     reveal_type(choices.is_never_satisfied(inferable=tuple[A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R]))
+```
+
+## Inferring a callback return union from many literals
+
+Each letter must belong to `A` or `B`. Depending on the constraint order, inference can run out of
+budget exploring those choices before the lists fix `A` and `B`.
+
+```py
+from typing import Callable, Literal
+
+type Letters = Literal["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"]
+
+def identity[T](x: T) -> T:
+    return x
+
+def infer[A, B](callback: Callable[[Letters], A | B], a: list[A], b: list[B]) -> tuple[A, B]:
+    raise NotImplementedError
+
+def check(ints: list[int], strs: list[str]):
+    # TODO: sometimes: revealed tuple[Unknown, Unknown]
+    # revealed: tuple[int, str]
+    reveal_type(infer(identity, ints, strs))
+```
+
+## Union order in an inferred constructor result
+
+The arguments fix `A` to `int` and `B` to `str | None`. The constraint order can affect the order in
+which we display the elements of `A | B`.
+
+```py
+class Box[T]:
+    value: T
+
+    def __init__[A, B](self: "Box[A | B]", left: "Box[A]", right: "Box[B]") -> None: ...
+
+def combine(left: Box[int], right: Box[str | None]):
+    # TODO: sometimes: revealed Box[int | str | None]
+    # TODO: sometimes: revealed Box[int | None | str]
+    # TODO: sometimes: revealed Box[str | None | int]
+    # revealed: Box[None | str | int]
+    reveal_type(Box(left, right))
 ```

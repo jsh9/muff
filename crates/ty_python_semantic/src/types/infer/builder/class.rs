@@ -12,9 +12,10 @@ use crate::types::{
         original_class_type,
     },
     special_form::TypeQualifier,
+    typed_dict::typed_dict_params_from_class_def,
 };
 use ruff_python_ast::{self as ast, helpers::any_over_expr};
-use ty_module_resolver::{ImportingFile, KnownModule, file_to_module};
+use ty_module_resolver::{KnownModule, file_to_module};
 use ty_python_core::{definition::Definition, scope::NodeWithScopeRef};
 
 enum ClassDecoratorApplication<'db> {
@@ -52,7 +53,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .as_deref()
             .expect("class type params scope without type params");
 
-        let binding_context = self.index.expect_single_definition(class);
+        let binding_context = self.index.expect_single_definition(self.db(), class);
         let previous_typevar_binding_context =
             self.typevar_binding_context.replace(binding_context);
 
@@ -130,8 +131,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .node_scope(NodeWithScopeRef::Class(class_node))
             .to_scope_id(db, self.program_file());
 
-        let file = self.program_file();
-        let importing_file = ImportingFile::File(file.file(db), env.resolver_environment(db));
+        let importing_file = self.context.importing_file();
         let maybe_known_class = KnownClass::try_from_file_and_name(db, importing_file, name);
 
         let known_module = || {
@@ -159,6 +159,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
             .arguments
             .as_deref()
             .is_some_and(|arguments| arguments.find_keyword("metaclass").is_some());
+        let typed_dict_params = typed_dict_params_from_class_def(class_node);
         let infer_original_class_ty = |deprecated,
                                        type_check_only,
                                        dataclass_params,
@@ -179,6 +180,7 @@ impl<'db> TypeInferenceBuilder<'db, '_> {
                     StaticClassHeader {
                         known: maybe_known_class,
                         dataclass_params,
+                        typed_dict_params,
                         has_explicit_bases,
                         has_explicit_metaclass,
                     },

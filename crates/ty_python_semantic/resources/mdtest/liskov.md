@@ -1050,6 +1050,41 @@ info: incompatible return types: `str` is not assignable to `int`
 info: This violates the Liskov Substitution Principle
 ```
 
+### Conditional declarations
+
+An inherited conflict should point to the first reachable declaration of the method.
+
+```pyi
+class Conditional:
+    if False:
+        def method(self) -> int: ...
+
+    else:
+        def method(self) -> str: ...
+
+class ReturnsInt:
+    def method(self) -> int: ...
+
+class Conflict(Conditional, ReturnsInt): ...  # snapshot: incompatible-method-override
+```
+
+```snapshot
+error[incompatible-method-override]: Base classes for class `Conflict` define method `method` incompatibly
+  --> src/mdtest_snippet.pyi:11:7
+   |
+ 6 |         def method(self) -> str: ...
+   |             ------ `Conditional.method` defined here
+ 7 |
+ 8 | class ReturnsInt:
+ 9 |     def method(self) -> int: ...
+   |         ------ `ReturnsInt.method` defined here
+10 |
+11 | class Conflict(Conditional, ReturnsInt): ...  # snapshot: incompatible-method-override
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Conditional.method` is incompatible with `ReturnsInt.method`
+info: incompatible return types: `str` is not assignable to `int`
+info: This violates the Liskov Substitution Principle
+```
+
 ### Empty bases do not hide conflicts
 
 An empty base can appear before, between, or after the bases that define the conflicting methods.
@@ -2458,9 +2493,9 @@ error[incompatible-method-override]: Invalid override of method `__eq__`
   3 |     def __eq__(self, other: "Bad") -> bool:  # snapshot: incompatible-method-override
     |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ Definition is incompatible with `object.__eq__`
     |
-   ::: stdlib/builtins.pyi:137:9
+   ::: stdlib/builtins.pyi:150:9
     |
-137 |     def __eq__(self, value: object, /) -> bool: ...
+150 |     def __eq__(self, value: object, /) -> bool: ...
     |         -------------------------------------- `object.__eq__` defined here
 info: parameter `value` has an incompatible type: `object` is not assignable to `Bad`
 info: This violates the Liskov Substitution Principle
@@ -4134,6 +4169,28 @@ class ReadOnly(Base):
     @property
     def value(self) -> int:  # error: [incompatible-property-override]
         return 0
+```
+
+## Property setter writing to a global of the same name
+
+The getter widens the inherited read type to `str | None`. We report the override once, on the
+setter that completes the property ([ty #5024](https://github.com/astral-sh/ty/issues/5024)).
+
+```py
+value: str | None = None
+
+class Base:
+    value: str
+
+class Child(Base):
+    @property
+    def value(self) -> str | None:
+        return value
+
+    @value.setter
+    def value(self, new_value: str | None) -> None:  # error: [incompatible-property-override]
+        global value  # ok
+        value = new_value
 ```
 
 ## Removing attribute writes
