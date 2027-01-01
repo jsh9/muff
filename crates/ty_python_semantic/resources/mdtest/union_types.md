@@ -244,6 +244,26 @@ def _(literals_first: Literal[1, 2] | NumeratorOne, protocol_first: NumeratorOne
     reveal_type(protocol_first)  # revealed: NumeratorOne | Literal[2]
 ```
 
+## Unions of string and bytes literals with a sequence
+
+A string is a sequence of its characters, and a bytes object is a sequence of integers. Only
+literals whose elements all satisfy the sequence's element type are redundant in the union.
+
+```py
+from collections.abc import Sequence
+from typing import Literal
+from ty_extensions import Intersection
+
+def _(
+    strings: Literal["aa", "ab"] | Sequence[Literal["a"]],
+    bytes_: Literal[b"ab", b"aa"] | Sequence[Literal[97]],
+    nested: Literal["aa", "ab"] | Intersection[str, Sequence[Literal["a"]]],
+):
+    reveal_type(strings)  # revealed: Literal["ab"] | Sequence[Literal["a"]]
+    reveal_type(bytes_)  # revealed: Literal[b"ab"] | Sequence[Literal[97]]
+    reveal_type(nested)  # revealed: Literal["ab"] | (str & Sequence[Literal["a"]])
+```
+
 ## Unions of string and bytes literals with a length protocol
 
 For both strings and bytes, a protocol can distinguish literals by their length.
@@ -266,7 +286,7 @@ def _(
     reveal_type(bytes_last)  # revealed: LengthOne | Literal[b"ab"]
 ```
 
-## Unions of class objects and string literals
+## Unions of class objects and built-in literals
 
 ```py
 from typing import Literal
@@ -275,6 +295,10 @@ def _(dtype: type[float] | Literal["float", "double"]):
     reveal_type(dtype)  # revealed: type[float] | Literal["float", "double"]
     if isinstance(dtype, str):
         reveal_type(dtype)  # revealed: Literal["float", "double"]
+
+def _(a: type[float] | Literal[b"f", b"d"], b: Literal[1, 2] | type[float]):
+    reveal_type(a)  # revealed: type[float] | Literal[b"f", b"d"]
+    reveal_type(b)  # revealed: Literal[1, 2] | type[float]
 ```
 
 If the metaclass never returns, there is no class object to include in the union.
@@ -289,6 +313,72 @@ class C(metaclass=meta): ...
 
 def _(x: type[C] | Literal["a"]):
     reveal_type(x)  # revealed: Literal["a"]
+
+def _(x: type[C] | Literal[1, 2], y: type[C] | Literal[b"a", b"b"]):
+    reveal_type(x)  # revealed: Literal[1, 2]
+    reveal_type(y)  # revealed: Literal[b"a", b"b"]
+```
+
+## Class objects in unions of instances
+
+A class object can be covered by its metaclass or one of the metaclass's bases. An instance of `C`
+and the class object `C` remain distinct, even when the class object appears twice.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+class Meta(type): ...
+class DerivedMeta(Meta): ...
+class A(metaclass=Meta): ...
+class B(metaclass=DerivedMeta): ...
+class C: ...
+
+def _(value: str | bytes | int | range | bytearray | Exception | C | Meta):
+    reveal_type([value, C, A, B, C])  # revealed: list[str | bytes | int | range | bytearray | Exception | C | Meta | <class 'C'>]
+```
+
+When a metaclass has a generic base, its specialization matters.
+
+```py
+class Tag[T]:
+    value: T
+
+class StringMeta(type, Tag[str]): ...
+class IntMeta(type, Tag[int]): ...
+class X(metaclass=StringMeta): ...
+class Y(metaclass=IntMeta): ...
+
+def _(value: str | bytes | int | range | bytearray | Exception | C | Tag[str]):
+    reveal_type([value, X, Y])  # revealed: list[str | bytes | int | range | bytearray | Exception | C | Tag[str] | <class 'Y'>]
+```
+
+A metaclass that never returns contributes no class object.
+
+```py
+from typing import Never
+
+def fail(*args: object) -> Never:
+    raise ValueError
+
+class Missing(metaclass=fail): ...
+
+def _(value: str | bytes | int | range | bytearray | Exception | C | Meta):
+    reveal_type([value, Missing])  # revealed: list[str | bytes | int | range | bytearray | Exception | C | Meta]
+```
+
+## A specialized sequence can distinguish literals of the same kind
+
+The sequence covers only strings made up entirely of `"a"`.
+
+```py
+from collections.abc import Sequence
+from typing import Literal
+
+def _(x: Sequence[Literal["a"]] | type[float] | Literal["ab", "aa", "ac"]):
+    reveal_type(x)  # revealed: Sequence[Literal["a"]] | type[float] | Literal["ab", "ac"]
 ```
 
 ## Do not erase `Unknown`
@@ -359,6 +449,22 @@ def _(
     reveal_type(distinct)  # revealed: (P & ~R) | (Q & ~R)
     reveal_type(narrower_last)  # revealed: P & Q
     reveal_type(narrower_first)  # revealed: P & Q
+```
+
+After both conjunctions fail, `primary` lacks at least one attribute from each group of three. The
+type of `fallback` subsumes all nine combinations because each also excludes `buffer`.
+
+```py
+def select(primary, fallback, use_primary: bool):
+    if hasattr(primary, "buffer") or hasattr(fallback, "buffer"):
+        return
+    if hasattr(primary, "read") and hasattr(primary, "seek") and hasattr(primary, "tell"):
+        return
+    if hasattr(primary, "write") and hasattr(primary, "writelines") and hasattr(primary, "flush"):
+        return
+
+    selected = primary if use_primary else fallback
+    reveal_type(selected)  # revealed: Unknown & ~<Protocol with members 'buffer'>
 ```
 
 Recombining the truthy and falsy parts of `int` also subsumes the earlier `bool` operand.
@@ -502,9 +608,14 @@ def _(c: BC, d: BD):
 
 ## Unions of tuples
 
-A union of a fixed-length tuple and a variable-length tuple must be collapsed to the variable-length
-element, never to the fixed-length element (`tuple[()] | tuple[Any, ...]` -> `tuple[Any, ...]`, not
-`tuple[()]`).
+`tuple[()]` is a subtype of `tuple[int, ...]`, so it is redundant in their union. In contrast,
+`tuple[Any, ...]` can materialize to `tuple[int]`, but `tuple[()] | tuple[Any, ...]` cannot: every
+materialization of the union must still allow `()`.
+
+```toml
+[environment]
+python-version = "3.11"
+```
 
 ```py
 from typing import Any
@@ -523,10 +634,49 @@ def f(
     reveal_type(b)  # revealed: tuple[int, ...]
     reveal_type(c)  # revealed: tuple[int] | tuple[str, ...]
     reveal_type(d)  # revealed: tuple[str, ...] | tuple[int]
-    reveal_type(e)  # revealed: tuple[Any, ...]
-    reveal_type(f)  # revealed: tuple[Any, ...]
+    reveal_type(e)  # revealed: tuple[()] | tuple[Any, ...]
+    reveal_type(f)  # revealed: tuple[Any, ...] | tuple[()]
     reveal_type(g)  # revealed: tuple[Any | str, ...]
     reveal_type(h)  # revealed: tuple[Any | str, ...]
+
+    one: tuple[int] = e  # error: [invalid-assignment]
+```
+
+Since `tuple[Any, ...]` can itself materialize to `tuple[()]`, the bottom materialization of the
+union is exactly `tuple[()]`.
+
+```py
+from ty_extensions import Bottom
+
+def _(x: Bottom[tuple[()] | tuple[Any, ...]]) -> tuple[int]:
+    reveal_type(x)  # revealed: tuple[()]
+    return x  # error: [invalid-explicit-return]
+```
+
+The same rule applies to a gradual segment between fixed elements and to a union where
+`tuple[Never, ...]` contributes the empty tuple.
+
+```py
+from typing import Never
+
+def _(
+    fixed: tuple[int, str] | tuple[int, *tuple[Any, ...], str],
+    variable: tuple[Never, ...] | tuple[Any, ...],
+):
+    reveal_type(fixed)  # revealed: tuple[int, str] | tuple[int, *tuple[Any, ...], str]
+    reveal_type(variable)  # revealed: tuple[Never, ...] | tuple[Any, ...]
+```
+
+Two gradual segments must line up before we can simplify their union. Even with the same minimum
+length, a required first element and a required last element can impose different constraints.
+
+```py
+def _(
+    aligned: tuple[bool, *tuple[Any, ...]] | tuple[int, *tuple[Any, ...]],
+    shifted: tuple[Any, *tuple[Any, ...]] | tuple[*tuple[Any, ...], Any],
+):
+    reveal_type(aligned)  # revealed: tuple[int, *tuple[Any, ...]]
+    reveal_type(shifted)  # revealed: tuple[Any, *tuple[Any, ...]] | tuple[*tuple[Any, ...], Any]
 ```
 
 Two tuples can share their first class object and differ in a later element. Even if `B` inherits

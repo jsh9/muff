@@ -11,8 +11,8 @@ use ty_module_resolver::{
 
 use crate::dunder_all::dunder_all_names;
 use crate::reachability::{
-    NarrowingProjector, ReachabilityEvaluationCache, evaluate_reachability,
-    evaluate_reachability_with_cache,
+    NarrowingProjector, PredicateEvaluator, ProjectionSharing, ReachabilityEvaluationCache,
+    evaluate_reachability, evaluate_reachability_with_cache,
 };
 use crate::types::{
     DeclaredType, KnownClass, MemberLookupPolicy, Type, TypeAndQualifiers, TypeQualifiers,
@@ -30,9 +30,9 @@ use ty_python_core::reachability_constraints::{
 use ty_python_core::scope::ScopeId;
 use ty_python_core::{
     BindingKind, BindingWithConstraints, BindingWithConstraintsIterator, BoundnessAnalysis,
-    DeclarationSources, DeclarationWithConstraint, DeclarationsIterator,
-    ImportedFinalCandidatesIterator, ProgramFile, Truthiness, global_scope, place_table,
-    use_def_map,
+    DeclarationSources, DeclarationWithConstraint, DeclarationsIterator, FileScopeId,
+    ImportedFinalCandidatesIterator, PlaceTable, ProgramFile, SemanticIndex, Truthiness,
+    global_scope, place_table, semantic_index, use_def_map,
 };
 
 pub(crate) use implicit_globals::{
@@ -484,6 +484,7 @@ pub(crate) fn symbol<'db>(
     symbol_impl(
         db,
         scope,
+        None,
         name,
         RequiresExplicitReExport::No,
         considered_definitions,
@@ -500,12 +501,14 @@ pub(crate) fn symbol<'db>(
 /// Use [`imported_symbol`] to perform the lookup as seen from outside the file (e.g. via imports).
 pub(crate) fn explicit_global_symbol<'db>(
     db: &'db dyn Db,
-    file: ProgramFile<'db>,
+    index: &SemanticIndex<'db>,
     name: &str,
 ) -> PlaceAndQualifiers<'db> {
+    let global = FileScopeId::global();
     symbol_impl(
         db,
-        global_scope(db, file),
+        index.scope_id(global),
+        Some(index.place_table(global)),
         name,
         RequiresExplicitReExport::No,
         ConsideredDefinitions::AllReachable,
@@ -526,7 +529,7 @@ pub(crate) fn global_symbol<'db>(
     name: &str,
 ) -> PlaceAndQualifiers<'db> {
     let env = ProgramEnvironment::from_file(file);
-    explicit_global_symbol(db, file, name).or_fall_back_to(db, &env, || {
+    explicit_global_symbol(db, semantic_index(db, file), name).or_fall_back_to(db, &env, || {
         module_type_implicit_global_symbol(db, file, name)
     })
 }
@@ -593,9 +596,10 @@ pub(crate) fn imported_symbol<'db>(
         symbol_impl(
             db,
             global_scope(db, file),
+            None,
             name,
             requires_explicit_reexport,
-            ConsideredDefinitions::EndOfScope,
+            ConsideredDefinitions::Imported,
         )
     })
     .or_fall_back_to(db, env, || {
@@ -697,6 +701,7 @@ fn builtins_symbol_impl<'db>(
         let found_symbol = symbol_impl(
             db,
             scope,
+            None,
             symbol,
             RequiresExplicitReExport::Yes,
             ConsideredDefinitions::EndOfScope,
@@ -1346,8 +1351,15 @@ pub(crate) fn place_by_id<'db>(
     // If the place is declared, the public type is based on declarations; otherwise, it's based
     // on inference from bindings.
 
+    let cache = match considered_definitions {
+        ConsideredDefinitions::Imported => {
+            ReachabilityEvaluationCache::for_import(db, scope, use_def)
+        }
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::AllReachable => None,
+    };
+    let cache = cache.as_ref();
     let (declarations, imported_final) = match considered_definitions {
-        ConsideredDefinitions::EndOfScope => (
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::Imported => (
             use_def.end_of_scope_declarations(place_id),
             use_def.end_of_scope_imported_final_candidates(place_id),
         ),
@@ -1358,18 +1370,20 @@ pub(crate) fn place_by_id<'db>(
     };
 
     let declared =
-        place_from_declarations_impl(db, &env, declarations, requires_explicit_reexport, None)
+        place_from_declarations_impl(db, &env, declarations, requires_explicit_reexport, cache)
             .with_imported_final_impl(
                 db,
                 &env,
                 imported_final,
                 requires_explicit_reexport,
-                None,
+                cache,
                 false,
             );
 
     let all_considered_bindings = || match considered_definitions {
-        ConsideredDefinitions::EndOfScope => use_def.end_of_scope_bindings(place_id),
+        ConsideredDefinitions::EndOfScope | ConsideredDefinitions::Imported => {
+            use_def.end_of_scope_bindings(place_id)
+        }
         ConsideredDefinitions::AllReachable => use_def.reachable_bindings(place_id),
     };
 
@@ -1393,7 +1407,7 @@ pub(crate) fn place_by_id<'db>(
             let bindings = all_considered_bindings();
             let boundness_analysis = bindings.boundness_analysis();
             let inferred =
-                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, None);
+                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, cache);
 
             let place = match inferred.place {
                 // Place is possibly undeclared and definitely unbound
@@ -1436,7 +1450,7 @@ pub(crate) fn place_by_id<'db>(
             let bindings = all_considered_bindings();
             let boundness_analysis = bindings.boundness_analysis();
             let mut inferred =
-                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, None)
+                place_from_bindings_impl(db, &env, bindings, requires_explicit_reexport, cache)
                     .place;
 
             if let Some(declaration) = declaration {
@@ -1589,6 +1603,7 @@ impl<'db> DeclarationsBoundnessEvaluator<'_, 'db> {
 fn symbol_impl<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
+    table: Option<&PlaceTable>,
     name: &str,
     requires_explicit_reexport: RequiresExplicitReExport,
     considered_definitions: ConsideredDefinitions,
@@ -1631,7 +1646,8 @@ fn symbol_impl<'db>(
         }
     }
 
-    place_table(db, scope)
+    table
+        .unwrap_or_else(|| place_table(db, scope))
         .symbol_id(name)
         .map_or_default(|symbol| {
             place_by_id(
@@ -1840,6 +1856,12 @@ fn place_from_bindings_impl<'db>(
     requires_explicit_reexport: RequiresExplicitReExport,
     reachability_cache: Option<&ReachabilityEvaluationCache<'db>>,
 ) -> PlaceWithDefinition<'db> {
+    if bindings_with_constraints.is_unbound() {
+        return PlaceWithDefinition {
+            place: Place::Undefined,
+            first_definition: None,
+        };
+    }
     if !requires_explicit_reexport.is_yes()
         && let Some(binding) = bindings_with_constraints.single_unconstrained_binding()
     {
@@ -1852,6 +1874,11 @@ fn place_from_bindings_impl<'db>(
     let predicates = bindings_with_constraints.predicates();
     let reachability_constraints = bindings_with_constraints.reachability_constraints();
     let boundness_analysis = bindings_with_constraints.boundness_analysis();
+    let sharing = if bindings_with_constraints.as_single().is_some() {
+        ProjectionSharing::Isolated
+    } else {
+        ProjectionSharing::Shared
+    };
     let mut bindings_with_constraints = bindings_with_constraints.peekable();
 
     let is_non_exported = |binding: Definition<'db>| {
@@ -2023,14 +2050,17 @@ fn place_from_bindings_impl<'db>(
                             db,
                             env,
                             narrowing_constraint.narrowing_constraints(),
-                            predicates,
+                            PredicateEvaluator::for_graph(
+                                predicates,
+                                reachability_constraints,
+                                reachability_cache,
+                            ),
                             narrowing_constraint.predicate_narrowing_targets(),
                             binding.place(db),
                             binding_ty,
                         )
-                        .with_reachability_cache(reachability_cache, reachability_constraints)
                     })
-                    .narrow(constraint, binding_ty),
+                    .narrow(constraint, binding_ty, sharing),
             };
             Some((narrowed, static_reachability))
         },
@@ -2786,6 +2816,8 @@ pub(crate) enum ConsideredDefinitions {
     /// Consider only the definitions that are "live" at the end of the scope, i.e. those
     /// that have not been shadowed or deleted.
     EndOfScope,
+    /// Consider the definitions live at module exit, assuming initialization succeeded.
+    Imported,
     /// Consider all definitions that are reachable from the start of the scope.
     AllReachable,
 }

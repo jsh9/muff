@@ -1,13 +1,14 @@
 use std::cell::{OnceCell, RefCell};
 use std::hash::BuildHasher;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use except_handlers::{ExceptionContextStackManager, ExceptionHandlers};
 use itertools::Itertools;
 use ruff_python_ast::helpers::{Truthiness, any_over_expr, is_dotted_name};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
-use ruff_db::parsed::ParsedModuleRef;
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 
 use ruff_db::source::{SourceText, source_text};
 use ruff_index::IndexVec;
@@ -33,12 +34,12 @@ use crate::ast_node_ref::AstNodeRef;
 use crate::definition::{
     AnnotatedAssignmentDefinitionNodeRef, AssignmentDefinitionNodeRef, BindingsOwner,
     ComprehensionDefinitionNodeRef, Definition, DefinitionCategory, DefinitionKind,
-    DefinitionNodeKey, DefinitionNodeRef, Definitions, DictKeyAssignmentNodeRef,
-    ExceptHandlerDefinitionNodeRef, ForStmtDefinitionNodeRef, ImportDefinitionNodeRef,
-    ImportFromDefinitionNodeRef, ImportFromSubmoduleDefinitionNodeRef,
-    LambdaParameterDefinitionNodeRef, LoopHeaderDefinitionNodeRef, LoopStmtRef,
-    MatchPatternDefinitionNodeRef, NestedBindingExecution, NestedBindingsDefinitionKind,
-    ParameterDefinitionNodeRef, StarImportDefinitionNodeRef, WithItemDefinitionNodeRef,
+    DefinitionNodeKey, DefinitionNodeRef, DictKeyAssignmentNodeRef, ExceptHandlerDefinitionNodeRef,
+    ForStmtDefinitionNodeRef, ImportDefinitionNodeRef, ImportFromDefinitionNodeRef,
+    ImportFromSubmoduleDefinitionNodeRef, LambdaParameterDefinitionNodeRef,
+    LoopHeaderDefinitionNodeRef, LoopStmtRef, MatchPatternDefinitionNodeRef,
+    NestedBindingExecution, NestedBindingsDefinitionKind, ParameterDefinitionNodeRef,
+    StarImportDefinitionNodeRef, WithItemDefinitionNodeRef,
 };
 use crate::expression::{Expression, ExpressionContext, ExpressionKind};
 use crate::frozen::{FrozenMap, FrozenSet};
@@ -69,11 +70,11 @@ use crate::unpack::{Unpack, UnpackKind, UnpackPosition, UnpackValue};
 use crate::use_def::{
     BindingKind, EnclosingSnapshotKey, FlowSnapshot, FutureDefinitions, ImportedQualifierAction,
     LiveBinding, LiveBindingStatus, PreviousDefinitions, ScopedDefinitionId,
-    ScopedEnclosingSnapshotId, StubParameter, UseDefMapBuilder, UseDefMapInterner,
+    ScopedEnclosingSnapshotId, StubParameter, StubParameters, UseDefMapBuilder, UseDefMaps,
 };
 use crate::{
-    AncestorsIter, DefinitionsByNode, EvaluationMode, LoopHeader, LoopHeaderId,
-    NarrowingAliasPredicate, PossiblyNarrowedPlaces, SemanticIndex,
+    AncestorsIter, EvaluationMode, LoopHeader, LoopHeaderId, NarrowingAliasPredicate,
+    PossiblyNarrowedPlaces, SemanticIndex,
 };
 use crate::{Db, Statement, StatementNodeKey};
 
@@ -278,7 +279,8 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     resolver_environment: ResolverEnvironment<'db>,
     python_version: PythonVersion,
     source_text: OnceCell<SourceText>,
-    semantic_checker: SemanticSyntaxChecker,
+    /// Present when the file is checked for diagnostics.
+    semantic_checker: Option<SemanticSyntaxChecker>,
     /// Whether the current statement is inside a `try` statement, including its `except`, `else`,
     /// and `finally` suites. Used for semantic syntax checks independently of handler activity.
     in_try_statement: bool,
@@ -287,12 +289,12 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     scopes: IndexVec<FileScopeId, Scope>,
     scope_ids_by_scope: IndexVec<FileScopeId, ScopeId<'db>>,
     place_tables: IndexVec<FileScopeId, PlaceTableBuilder>,
-    ast_ids: AstIdsBuilder,
-    // Box to avoid copying large builders when this index grows.
-    use_def_maps: IndexVec<FileScopeId, Box<UseDefMapBuilder<'db>>>,
+    ast_ids: AstIdsBuilder<'db>,
+    deferred_parameters: Vec<(DefinitionNodeKey, (FileScopeId, u32))>,
+    use_def_maps: UseDefMaps<'db>,
     scopes_by_node: FxHashMap<NodeWithScopeKey, FileScopeId>,
-    definitions_by_node: FxHashMap<DefinitionNodeKey, Definitions<'db>>,
     expressions_by_node: FxHashMap<ExpressionNodeKey, Expression<'db>>,
+    match_patterns_by_subject: FxHashMap<ExpressionNodeKey, PatternPredicate<'db>>,
     unpacks_by_target: FxHashMap<ExpressionNodeKey, Unpack<'db>>,
     condition_flow_snapshots_by_node: FxHashMap<ExpressionNodeKey, ConditionFlowSnapshots>,
     statements_by_node: FxHashMap<StatementNodeKey, Statement<'db>>,
@@ -304,10 +306,10 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     collections_by_use: FxHashMap<ExpressionNodeKey, Definition<'db>>,
     // A map from a collection initializer definition to statements containing a constraining use.
     uses_by_collection: FxHashMap<Definition<'db>, Vec<(Statement<'db>, ExpressionNodeKey)>>,
-    /// Hashset of all [`FileScopeId`]s that correspond to [generator functions].
+    /// The `yield` and `yield from` expressions in each [generator function].
     ///
-    /// [generator functions]: https://docs.python.org/3/glossary.html#term-generator
-    generator_functions: FxHashSet<FileScopeId>,
+    /// [generator function]: https://docs.python.org/3/glossary.html#term-generator
+    yield_expressions: FxHashMap<FileScopeId, Vec<AstNodeRef<ast::Expr>>>,
     /// Hashset of all [`FileScopeId`]s that correspond to asynchronous comprehensions.
     async_comprehensions: FxHashSet<FileScopeId>,
     /// Node indices of syntactic annotation roots.
@@ -333,10 +335,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         file: ProgramFile<'db>,
         module_ref: &'ast ParsedModuleRef,
     ) -> Self {
+        let source_file = file.file(db);
         let mut builder = Self {
             db,
             file,
-            source_type: file.file(db).source_type(db),
+            source_type: source_file.source_type(db),
             module: module_ref,
             scope_stack: Vec::new(),
             current_assignments: Vec::new(),
@@ -352,12 +355,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             scopes: IndexVec::new(),
             place_tables: IndexVec::new(),
             ast_ids: AstIdsBuilder::with_node_count(module_ref.node_count()),
+            deferred_parameters: Vec::new(),
             scope_ids_by_scope: IndexVec::new(),
-            use_def_maps: IndexVec::new(),
+            use_def_maps: UseDefMaps::default(),
 
             scopes_by_node: FxHashMap::default(),
-            definitions_by_node: FxHashMap::default(),
             expressions_by_node: FxHashMap::default(),
+            match_patterns_by_subject: FxHashMap::default(),
             unpacks_by_target: FxHashMap::default(),
             condition_flow_snapshots_by_node: FxHashMap::default(),
             statements_by_node: FxHashMap::default(),
@@ -367,7 +371,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
             seen_submodule_imports: FxHashSet::default(),
             imported_modules: FxHashSet::default(),
-            generator_functions: FxHashSet::default(),
+            yield_expressions: FxHashMap::default(),
             async_comprehensions: FxHashSet::default(),
             annotations: Vec::new(),
 
@@ -377,7 +381,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             resolver_environment: file.resolver_environment(db),
             python_version: file.python_version(db),
             source_text: OnceCell::new(),
-            semantic_checker: SemanticSyntaxChecker::default(),
+            semantic_checker: db
+                .should_check_file(source_file)
+                .then(SemanticSyntaxChecker::default),
             in_try_statement: false,
             semantic_syntax_errors: RefCell::default(),
             narrowing_aliases: NarrowingAliases::default(),
@@ -415,18 +421,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         }
     }
 
-    fn expect_single_definition(
-        &self,
-        definition_key: impl Into<DefinitionNodeKey> + std::fmt::Debug + Copy,
-    ) -> Definition<'db> {
-        let definitions = &self.definitions_by_node[&definition_key.into()];
-        debug_assert_eq!(
-            definitions.len(),
-            1,
-            "Expected exactly one definition to be associated with AST node {definition_key:?} but found {}",
-            definitions.len()
-        );
-        definitions[0]
+    fn expect_single_definition(&self, key: impl Into<DefinitionNodeKey>) -> Definition<'db> {
+        *self
+            .ast_ids
+            .definition(key.into())
+            .expect("missing definition")
     }
 
     /// See [`SemanticIndex::visible_ancestor_scopes`].
@@ -532,8 +531,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
         let file_scope_id = self.scopes.push(scope);
         self.place_tables.push(PlaceTableBuilder::default());
-        self.use_def_maps
-            .push(Box::new(UseDefMapBuilder::new(scope_kind)));
+        self.use_def_maps.push(scope_kind);
 
         let scope_id = ScopeId::new(self.db, self.file, file_scope_id);
 
@@ -813,7 +811,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let Some(snapshots) = self.lazy_snapshots.get(name) else {
             return;
         };
-        for &(key, snapshot_id) in snapshots {
+        // Scope IDs are assigned on entry, and snapshots are appended on exit. While
+        // the current scope is open, snapshots from its descendants form a suffix.
+        // Earlier snapshots can't see a binding in this scope.
+        let start = snapshots.partition_point(|(key, _)| key.nested_scope < current_scope);
+        for &(key, snapshot_id) in &snapshots[start..] {
             // A binding between the snapshot and this scope shadows the reassignment.
             let first_binding =
                 self.visible_ancestor_scopes(key.enclosing_scope)
@@ -892,7 +894,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let ScopeInfo {
             file_scope_id: popped_scope_id,
             narrowing_aliases,
-            mut nested_global_or_nonlocal_declarations,
+            nested_global_or_nonlocal_declarations,
             this_scope_global_or_nonlocal_declarations,
             pending_captures,
             ..
@@ -924,6 +926,31 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             }
         }
 
+        // Resolving nested declarations can still remove bindings from the class namespace,
+        // so do it before we finish the use-def map.
+        let nested_declarations = self.finish_nested_declarations(
+            popped_scope_id,
+            nested_global_or_nonlocal_declarations,
+            &this_scope_global_or_nonlocal_declarations,
+        );
+
+        // A comprehension that forwards a walrus records its own declaration.
+        // Its parent reads the live binding status after this scope is popped.
+        let has_walrus = popped_scope_kind == ScopeKind::Comprehension
+            && !this_scope_global_or_nonlocal_declarations.is_empty();
+        self.use_def_maps.pop(popped_scope_id, has_walrus);
+        nested_declarations
+    }
+
+    /// Resolve nested `nonlocal` declarations and pass the remaining declarations to the parent.
+    fn finish_nested_declarations(
+        &mut self,
+        popped_scope_id: FileScopeId,
+        mut nested_global_or_nonlocal_declarations: NestedGlobalOrNonlocalDeclarations,
+        this_scope_global_or_nonlocal_declarations: &FxHashMap<Name, TextRange>,
+    ) -> NestedGlobalOrNonlocalDeclarations {
+        let popped_scope_kind = self.scopes[popped_scope_id].kind();
+
         // If we've popped the module scope, there is no enclosing scope that needs our nested
         // bindings. Short-circuit here and return an empty map.
         if popped_scope_kind.is_module() {
@@ -944,7 +971,16 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         //    `nonlocal` declarations (legally or illegally) from further nested scopes.
         // 2. See whether it contributes any nested `global` or `nonlocal` declarations to the
         //    enclosing scope.
-        for symbol in self.place_tables[popped_scope_id].symbols() {
+        for (index, symbol) in self.place_tables[popped_scope_id].symbols().enumerate() {
+            // Nested writes can affect reads in the class body, but they target an outer
+            // scope and must be excluded from the completed class namespace.
+            if popped_scope_kind.is_class()
+                && nested_global_or_nonlocal_declarations.contains_key(symbol.name())
+            {
+                self.use_def_maps[popped_scope_id]
+                    .remove_nested_class_bindings(ScopedSymbolId::from_usize(index));
+            }
+
             // Filter out any nested `nonlocal` declaration that resolve in the popped scope.
             // Typically these resolve to a defined (bound or declared) symbol, but they can also
             // resolve (illegally) to an unbound `global` declaration. Remove any resolved
@@ -1368,6 +1404,22 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.current_use_def_map_mut().restore(state)
     }
 
+    /// Save the exit of an `if` or `match` branch for the eventual merge and resume the
+    /// unmatched path, if any. Even a terminal branch must restore the unmatched path.
+    ///
+    /// The merge ignores statically unreachable exits. Keeping them until then could
+    /// retain a growing copy of the place tables for every branch in a dispatch chain.
+    fn finish_branch(&mut self, exits: &mut Vec<FlowSnapshot>, unmatched: Option<FlowSnapshot>) {
+        let reachable =
+            self.current_use_def_map().reachability != ScopedReachabilityConstraintId::ALWAYS_FALSE;
+        let exit = unmatched.map(|state| self.flow_restore(state));
+        if reachable {
+            // A final catch-all stays current as the merge base. Keep its place at
+            // the end of the merge as well to preserve the order of constraint joins.
+            exits.push(exit.unwrap_or_else(|| self.flow_snapshot()));
+        }
+    }
+
     fn flow_merge(&mut self, state: FlowSnapshot) {
         self.current_use_def_map_mut().merge(state);
     }
@@ -1472,8 +1524,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 );
             }
             Some(CurrentAssignment::Named(named)) => {
-                self.mark_comprehension_named_target(place_id, named.target.range());
-                self.add_definition(place_id, named);
+                // See https://peps.python.org/pep-0572/#differences-between-assignment-expressions-and-assignment-statements
+                if named.target.is_name_expr() {
+                    self.mark_comprehension_named_target(place_id, named.target.range());
+                    self.add_definition(place_id, named);
+                }
             }
             Some(CurrentAssignment::Comprehension {
                 unpack,
@@ -1509,10 +1564,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         }
     }
 
-    fn add_entry_for_definition_key(&mut self, key: DefinitionNodeKey) -> &mut Definitions<'db> {
-        self.definitions_by_node.entry(key).or_default()
-    }
-
     /// Add a [`Definition`] associated with the `definition_node` AST node.
     ///
     /// ## Panics
@@ -1536,12 +1587,29 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         place: ScopedPlaceId,
         definition_node: impl Into<DefinitionNodeRef<'ast, 'db>> + std::fmt::Debug + Copy,
     ) -> Definition<'db> {
-        let (definition, num_definitions) =
-            self.create_additional_definition(place, definition_node);
-        debug_assert_eq!(
-            num_definitions, 1,
-            "Attempted to create multiple `Definition`s associated with AST node {definition_node:?}"
-        );
+        let node = definition_node.into();
+        let kind = node.into_owned(self.module);
+        let is_reexported = kind.is_reexported();
+        let definition =
+            Definition::new(self.db, self.current_scope_id(), place, kind, is_reexported);
+
+        match node {
+            // Loop headers are retrieved through the loop token.
+            DefinitionNodeRef::LoopHeader(_) => {}
+            DefinitionNodeRef::ImportStar(_) => {
+                self.ast_ids
+                    .record_star_import_definition(node.key(), definition);
+            }
+            _ => {
+                let previous = self
+                    .ast_ids
+                    .record_single_definition(node.key(), definition);
+                debug_assert!(
+                    previous.is_none(),
+                    "Attempted to create multiple `Definition`s associated with AST node {definition_node:?}"
+                );
+            }
+        }
         definition
     }
 
@@ -1562,54 +1630,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
     fn delete_binding(&mut self, place: ScopedPlaceId) {
         self.current_use_def_map_mut().delete_binding(place);
-    }
-
-    /// Push a new [`Definition`] onto the list of definitions
-    /// associated with the `definition_node` AST node.
-    ///
-    /// Most AST nodes can only be associated with at most one [`Definition`]. Generally prefer
-    /// `add_definition` above, which enforces that. This method should currently only be used with
-    /// `*` imports and loop headers.
-    fn push_additional_definition(
-        &mut self,
-        place: ScopedPlaceId,
-        definition_node: impl Into<DefinitionNodeRef<'ast, 'db>>,
-    ) {
-        let (definition, _) = self.create_additional_definition(place, definition_node);
-        self.record_definition(place, definition, None);
-    }
-
-    /// Create a [`Definition`] without recording it in control flow.
-    ///
-    /// Returns the new definition and the number of definitions now associated with its AST
-    /// node. Loop headers are not stored by AST node, so their count is zero. Prefer
-    /// [`Self::create_definition`] when the node must have exactly one definition.
-    fn create_additional_definition(
-        &mut self,
-        place: ScopedPlaceId,
-        definition_node: impl Into<DefinitionNodeRef<'ast, 'db>>,
-    ) -> (Definition<'db>, usize) {
-        let definition_node: DefinitionNodeRef<'ast, 'db> = definition_node.into();
-
-        // Note `definition_node` is guaranteed to be a child of `self.module`
-        let kind = definition_node.into_owned(self.module);
-        let is_loop_header = kind.is_loop_header();
-        let is_reexported = kind.is_reexported();
-
-        let definition: Definition<'db> =
-            Definition::new(self.db, self.current_scope_id(), place, kind, is_reexported);
-
-        let num_definitions = if is_loop_header {
-            // Loop headers are internal use-def definitions. They are retrieved through the loop
-            // token rather than by their AST node.
-            0
-        } else {
-            let definitions = self.add_entry_for_definition_key(definition_node.key());
-            definitions.push(definition);
-            definitions.len()
-        };
-
-        (definition, num_definitions)
     }
 
     /// Records an already-created definition in the current scope.
@@ -1883,7 +1903,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     loop_header_id,
                 };
                 // Note that `DefinitionKind::LoopHeader` doesn't shadow prior bindings.
-                self.push_additional_definition(place_id, loop_header_ref);
+                self.add_definition(place_id, loop_header_ref);
             }
         }
         let loop_min_definition_id = self.current_use_def_map_mut().next_definition_id();
@@ -2341,6 +2361,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     /// `lambda` needs its own entry. This field is temporary visitor state; only the recorded
     /// expression node IDs are retained in the semantic index.
     fn visit_boolean_test(&mut self, test: &'ast ast::Expr, context: ExpressionContext) {
+        if self.semantic_checker.is_none() {
+            self.visit_expr_with_context(test, context);
+            return;
+        }
+
         let scope = self.current_scope();
         let previous = self.active_boolean_test_scope.replace(scope);
         if previous != Some(scope) {
@@ -2694,21 +2719,20 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             | ast::Pattern::MatchOr(ast::PatternMatchOr { patterns, .. }) => {
                 patterns.iter().any(Self::pattern_has_bindings)
             }
+            // A trailing `**name` binds even if none of the nested patterns do.
             ast::Pattern::MatchMapping(pattern) => {
-                pattern.rest.is_some() || pattern.patterns.iter().any(Self::pattern_has_bindings)
+                pattern.items.iter().rev().any(|item| match item {
+                    ast::MappingPatternItem::KeyPatternPair { pattern, .. } => {
+                        Self::pattern_has_bindings(pattern)
+                    }
+                    ast::MappingPatternItem::Rest(_) => true,
+                })
             }
             ast::Pattern::MatchClass(pattern) => pattern
                 .arguments
-                .patterns
+                .items
                 .iter()
-                .chain(
-                    pattern
-                        .arguments
-                        .keywords
-                        .iter()
-                        .map(|keyword| &keyword.pattern),
-                )
-                .any(Self::pattern_has_bindings),
+                .any(|item| Self::pattern_has_bindings(item.pattern())),
             ast::Pattern::MatchStar(pattern) => pattern.name.is_some(),
             ast::Pattern::MatchAs(pattern) => {
                 pattern.name.is_some()
@@ -2747,39 +2771,53 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             }
             ast::Pattern::MatchClass(pattern) => {
                 let cls = self.add_standalone_expression(&pattern.cls);
-
+                // Count even misplaced positional patterns so neither buffer needs
+                // to shrink when converted to a boxed slice.
+                let arguments = &pattern.arguments;
+                let positional_count = arguments.iter_positionals().count();
+                let mut positional = Vec::with_capacity(positional_count);
+                let mut keywords = Vec::with_capacity(arguments.items.len() - positional_count);
+                for item in &arguments.items {
+                    match item {
+                        ast::PatternOrKeyword::Pattern(pattern) => {
+                            positional.push(self.predicate_kind(pattern));
+                        }
+                        ast::PatternOrKeyword::Keyword(keyword) => {
+                            keywords.push(ClassPatternKeywordPredicateKind {
+                                attr: keyword.attr.id.clone(),
+                                pattern: self.predicate_kind(&keyword.pattern),
+                            });
+                        }
+                    }
+                }
                 PatternPredicateKind::Class(ClassPatternPredicateKind {
                     class: cls,
-                    positional: pattern
-                        .arguments
-                        .patterns
-                        .iter()
-                        .map(|pattern| self.predicate_kind(pattern))
-                        .collect(),
-                    keywords: pattern
-                        .arguments
-                        .keywords
-                        .iter()
-                        .map(|keyword| ClassPatternKeywordPredicateKind {
-                            attr: keyword.attr.id.clone(),
-                            pattern: self.predicate_kind(&keyword.pattern),
-                        })
-                        .collect(),
+                    positional: positional.into_boxed_slice(),
+                    keywords: keywords.into_boxed_slice(),
                 })
             }
             ast::Pattern::MatchMapping(pattern) => {
+                // A final `**name` is stored separately. Exclude it so converting to a
+                // boxed slice doesn't have to shrink the buffer for a valid pattern.
+                let capacity = pattern.items.len() - usize::from(pattern.rest().is_some());
+                let mut entries = Vec::with_capacity(capacity);
+                let mut rest = None;
+                for item in &pattern.items {
+                    match item {
+                        ast::MappingPatternItem::KeyPatternPair { key, pattern } => {
+                            entries.push(MappingPatternEntryPredicateKind {
+                                key: self.add_standalone_expression(key),
+                                pattern: self.predicate_kind(pattern),
+                            });
+                        }
+                        ast::MappingPatternItem::Rest(name) => rest = Some(name),
+                    }
+                }
+
                 // Retain keyed entries for subject-aware exhaustiveness analysis.
                 PatternPredicateKind::Mapping(MappingPatternPredicateKind {
-                    entries: pattern
-                        .keys
-                        .iter()
-                        .zip(&pattern.patterns)
-                        .map(|(key, pattern)| MappingPatternEntryPredicateKind {
-                            key: self.add_standalone_expression(key),
-                            pattern: self.predicate_kind(pattern),
-                        })
-                        .collect(),
-                    rest: pattern.rest.as_ref().map(|name| name.id.clone()),
+                    entries: entries.into_boxed_slice(),
+                    rest: rest.map(|name| name.id.clone()),
                 })
             }
             ast::Pattern::MatchSequence(pattern) => {
@@ -2819,6 +2857,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         pattern: &ast::Pattern,
         guard: Option<&ast::Expr>,
         previous_pattern: Option<PatternPredicate<'db>>,
+        binding_checkpoint: Option<PatternPredicate<'db>>,
+        reachability_checkpoint: Option<PatternPredicate<'db>>,
     ) -> PatternPredicate<'db> {
         // This is called for the top-level pattern of each match arm. We need to create a
         // standalone expression for each arm of a match statement, since they can introduce
@@ -2842,7 +2882,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             subject,
             kind,
             guard,
-            previous_pattern.map(Box::new),
+            previous_pattern,
+            binding_checkpoint,
+            reachability_checkpoint,
         )
     }
 
@@ -2908,10 +2950,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         match pattern {
             ast::Pattern::MatchAs(pattern) => {
                 if let Some(name) = &pattern.name
-                    && let Some(definition) = self
-                        .definitions_by_node
-                        .get(&name.into())
-                        .and_then(|definitions| definitions.first())
+                    && let Some(definition) = self.ast_ids.definition(name.into())
                 {
                     let use_def = self.current_use_def_map();
                     bindings.extend(use_def.symbol_binding_definition_ids(symbol).filter(
@@ -3222,27 +3261,27 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.flow_restore(included_path)
     }
 
-    fn declare_parameters(&mut self, parameters: &'ast ast::Parameters, is_stub_body: bool) {
-        let nodes = parameters
-            .iter_non_variadic_params()
-            .map(ParameterDefinitionNodeRef::Parameter)
-            .chain(
-                parameters
-                    .vararg
-                    .as_deref()
-                    .map(ParameterDefinitionNodeRef::VariadicPositionalParameter),
-            )
-            .chain(
-                parameters
-                    .kwarg
-                    .as_deref()
-                    .map(ParameterDefinitionNodeRef::VariadicKeywordParameter),
-            );
-        if is_stub_body {
+    fn declare_parameters(&mut self, parameters: &'ast ast::Parameters, parameter_only: bool) {
+        let nodes = parameter_nodes(parameters);
+        if parameter_only && self.source_type.is_stub() && !self.in_type_checking_block {
+            // These bodies have no control flow. Inside a TYPE_CHECKING block we still
+            // need the map to retain the ranges of statements guarded by the block.
+            self.current_use_def_map_mut().stub_parameters = Some(StubParameters::Deferred);
+            let scope = self.current_scope();
+            for (position, node) in nodes.enumerate() {
+                self.declare_stub_symbol(node);
+                // Use the position because repeated names share a symbol.
+                let position =
+                    u32::try_from(position).expect("parameter positions fit in a node index");
+                self.deferred_parameters
+                    .push((node.parameter().into(), (scope, position)));
+            }
+        } else if parameter_only {
             let parameters = nodes
                 .map(|node| self.declare_stub_parameter(node))
                 .collect();
-            self.current_use_def_map_mut().stub_parameters = Some(parameters);
+            self.current_use_def_map_mut().stub_parameters =
+                Some(StubParameters::Eager(parameters));
         } else {
             for node in nodes {
                 let symbol = self.add_symbol(node.parameter().name.id().clone());
@@ -3260,6 +3299,15 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         &mut self,
         node: ParameterDefinitionNodeRef<'ast>,
     ) -> StubParameter<'db> {
+        let symbol = self.declare_stub_symbol(node);
+        StubParameter {
+            symbol,
+            definition: self.create_definition(symbol.into(), node),
+            annotated: node.parameter().annotation.is_some(),
+        }
+    }
+
+    fn declare_stub_symbol(&mut self, node: ParameterDefinitionNodeRef<'ast>) -> ScopedSymbolId {
         let parameter = node.parameter();
         let (symbol, _) = self
             .current_place_table_mut()
@@ -3267,15 +3315,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let info = self.current_place_table_mut().symbol_mut(symbol);
         info.mark_bound();
         info.mark_parameter();
-        let annotated = parameter.annotation.is_some();
-        if annotated {
+        if parameter.annotation.is_some() {
             info.mark_declared();
         }
-        StubParameter {
-            symbol,
-            definition: self.create_definition(symbol.into(), node),
-            annotated,
-        }
+        symbol
     }
 
     fn declare_lambda_parameters(
@@ -3420,7 +3463,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 .collect(),
         );
 
-        let mut use_def_map_interner = UseDefMapInterner::default();
         let mut interned_place_tables: FxHashMap<u64, SmallVec<[Arc<PlaceTable>; 1]>> =
             FxHashMap::default();
         let place_tables = self
@@ -3451,21 +3493,24 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             })
             .collect();
 
+        let python_file = self.file.python_file(self.db);
         SemanticIndex {
+            program_file: self.file,
+            program: self.file.program(self.db),
+            python_file,
+            file: python_file.file(self.db),
+            deferred_parameters: FrozenMap::from_entries(self.deferred_parameters),
             place_tables,
             scopes: self.scopes.into(),
-            definitions_by_node: DefinitionsByNode::from_map(self.definitions_by_node),
+            prefetching_completed: AtomicBool::new(false),
             expressions_by_node: self.expressions_by_node,
+            match_patterns_by_subject: FrozenMap::from(self.match_patterns_by_subject),
             unpacks_by_target: FrozenMap::from(self.unpacks_by_target),
             statements_by_node: self.statements_by_node,
             scope_ids_by_scope: self.scope_ids_by_scope.into(),
             ast_ids,
             scopes_by_node: self.scopes_by_node,
-            use_def_maps: self
-                .use_def_maps
-                .into_iter()
-                .map(|builder| use_def_map_interner.finish(builder))
-                .collect(),
+            use_def_maps: self.use_def_maps.finish(),
             enclosing_lambda_statements: FrozenMap::from(self.enclosing_lambda_statements),
             collections_by_use: FrozenMap::from(self.collections_by_use),
             uses_by_collection,
@@ -3473,7 +3518,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             has_future_annotations: self.has_future_annotations,
             enclosing_snapshots,
             semantic_syntax_errors,
-            generator_functions: FrozenSet::from(self.generator_functions),
+            yield_expressions: FrozenMap::from_entries(
+                self.yield_expressions
+                    .into_iter()
+                    .map(|(scope, yields)| (scope, yields.into_boxed_slice()))
+                    .collect(),
+            ),
             async_comprehensions: FrozenSet::from(self.async_comprehensions),
             annotations: self.annotations.into_boxed_slice(),
             narrowing_alias_predicates: FrozenMap::from(self.alias_predicates),
@@ -3481,9 +3531,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     }
 
     fn with_semantic_checker(&mut self, f: impl FnOnce(&mut SemanticSyntaxChecker, &Self)) {
-        let mut checker = std::mem::take(&mut self.semantic_checker);
-        f(&mut checker, self);
-        self.semantic_checker = checker;
+        if let Some(checker) = &mut self.semantic_checker {
+            let mut checker = std::mem::take(checker);
+            f(&mut checker, self);
+            self.semantic_checker = Some(checker);
+        }
     }
 
     fn source_text(&self) -> &SourceText {
@@ -3535,6 +3587,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     place_id
                 } else {
                     let mut place = PlaceExpr::try_from_expr(expr);
+                    if ctx.is_del()
+                        && let Some(PlaceExpr::Member(member)) = &mut place
+                    {
+                        member.mark_deleted();
+                    }
                     if let Some(PlaceExpr::Member(member)) = &mut place
                         && member.is_instance_attribute_candidate()
                         && let Some(attribute) = expr.as_attribute_expr()
@@ -3613,14 +3670,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             ast::Expr::Named(node) => {
                 self.visit_expr(&node.value);
 
-                // See https://peps.python.org/pep-0572/#differences-between-assignment-expressions-and-assignment-statements
-                if node.target.is_name_expr() {
-                    self.push_assignment(CurrentAssignment::Named(node));
-                    self.visit_expr(&node.target);
-                    self.pop_assignment();
-                } else {
-                    self.visit_expr(&node.target);
-                }
+                // In `items[[key] := 1] = 2`, the parser marks `key` as a store. Even this
+                // invalid target needs its own assignment context so we don't bind `key` to `2`.
+                self.push_assignment(CurrentAssignment::Named(node));
+                self.visit_expr(&node.target);
+                self.pop_assignment();
             }
             ast::Expr::Lambda(lambda) => {
                 self.current_statement_mut()
@@ -3743,7 +3797,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => {
                 let scope = self.current_scope();
                 if self.scopes[scope].kind() == ScopeKind::Function {
-                    self.generator_functions.insert(scope);
+                    self.yield_expressions
+                        .entry(scope)
+                        .or_default()
+                        .push(AstNodeRef::new(self.module, expr));
                 }
                 walk_expr(self, expr);
                 self.record_exception_checkpoint();
@@ -3958,7 +4015,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
                         builder.push_scope(NodeWithScopeRef::Function(function_def));
 
-                        builder.declare_parameters(parameters, ast::helpers::is_stub_body(body));
+                        // A leading docstring does not change any bindings. Still visit
+                        // it below to record its scope and statement range.
+                        let rest = ast::helpers::body_without_leading_docstring(body);
+                        let parameter_only = (!body.is_empty() && rest.is_empty())
+                            || ast::helpers::is_stub_body(rest);
+                        builder.declare_parameters(parameters, parameter_only);
 
                         let mut first_parameter_name = parameters
                             .iter_non_variadic_params()
@@ -4198,19 +4260,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     self.record_exception_checkpoint();
 
                     if &alias.name == "*" {
-                        // The following line maintains the invariant that every AST node that
-                        // implements `Into<DefinitionNodeKey>` must have an entry in the
-                        // `definitions_by_node` map. Maintaining this invariant ensures that
-                        // `SemanticIndex::definitions` can always look up the definitions for a
-                        // given AST node without panicking.
-                        //
-                        // The reason why maintaining this invariant requires special handling here
-                        // is that some `Alias` nodes may be associated with 0 definitions:
-                        // - If the import statement has invalid syntax: multiple `*` names in the `names` list
-                        //   (e.g. `from foo import *, bar, *`)
-                        // - If the `*` import refers to a module that has 0 exported names.
-                        // - If the module being imported from cannot be resolved.
-                        self.add_entry_for_definition_key(alias.into());
+                        self.ast_ids.register_star_import(alias.into());
 
                         if found_star {
                             continue;
@@ -4285,7 +4335,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                                 );
                             self.current_use_def_map_mut().reachability = definition_reachability;
 
-                            self.push_additional_definition(symbol_id.into(), node_ref);
+                            self.add_definition(symbol_id.into(), node_ref);
 
                             self.current_use_def_map_mut()
                                 .record_and_negate_star_import_reachability_constraint(
@@ -4581,9 +4631,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 });
 
                 for (clause_test, clause_body) in elif_else_clauses {
-                    // Save this branch for the merge and resume the path where no test
-                    // has succeeded yet.
-                    post_clauses.push(self.flow_restore(falsy));
+                    self.finish_branch(&mut post_clauses, Some(falsy));
 
                     self.record_negated_narrowing_constraint(last_predicate, last_narrowing_id);
                     self.record_negated_reachability_constraint(last_reachability_constraint);
@@ -4689,7 +4737,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     self.flow_restore(truthy);
                 }
                 let (predicate, predicate_id) = self.record_expression_narrowing_constraint(test);
-                self.record_reachability_constraint_id(predicate_id);
+                let initial_test = self.record_reachability_constraint_id(predicate_id);
 
                 self.visit_body(body);
                 let this_loop = self.pop_loop(outer_loop);
@@ -4713,21 +4761,28 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     test,
                 ));
 
-                // We execute the `else` branch once the condition evaluates to false. This could
-                // happen without ever executing the body, if the condition is false the first time
-                // it's tested. Or it could happen if a _later_ evaluation of the condition yields
-                // false. So we merge in the pre-loop state here into the post-body state:
-                self.flow_merge(pre_loop);
-
-                // The `else` branch can only be reached if the loop condition *can* be false. To
-                // model this correctly, we need a second copy of the while condition constraint,
-                // since the first and later evaluations might produce different results. We would
-                // otherwise simplify `predicate AND ~predicate` to `False`.
+                // The loop can reach `else` either because the first test was false or because
+                // a later test was false after the body ran. Use distinct predicates so that
+                // entering the body and eventually leaving it aren't contradictory.
                 let later_predicate_id = self.current_use_def_map_mut().add_predicate(predicate);
-                let later_reachability_constraint = self
+                let later_test = self
                     .current_reachability_constraints_mut()
                     .add_atom(later_predicate_id);
-                self.record_negated_reachability_constraint(later_reachability_constraint);
+
+                if self.current_scope().is_global() {
+                    // Importers assume the module finished initializing. Knowing that the loop
+                    // exited doesn't tell them whether a name assigned in the body was ever
+                    // bound, so keep the zero-iteration path conditional on the first test.
+                    self.record_negated_reachability_constraint(later_test);
+                    let after_body = self.flow_restore(pre_loop);
+                    self.record_negated_reachability_constraint(initial_test);
+                    let no_iteration = self.flow_restore(after_body);
+                    self.flow_merge(no_iteration);
+                } else {
+                    // Merge before testing for loop exit to keep local reachability graphs small.
+                    self.flow_merge(pre_loop);
+                    self.record_negated_reachability_constraint(later_test);
+                }
 
                 self.record_negated_narrowing_constraint(predicate, predicate_id);
 
@@ -4774,13 +4829,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 self.visit_body(body);
 
                 for item in items.iter().rev() {
-                    let mut exceptional_entries = self
+                    let exceptional_entries = self
                         .exception_context_stack_manager
-                        .finish_context_manager_context()
-                        .into_iter();
+                        .finish_context_manager_context();
 
-                    if let Some(exceptional_entry) = exceptional_entries.next() {
-                        let normal_exit = self.flow_snapshot();
+                    if let Some(normal_exit) = self
+                        .current_use_def_map_mut()
+                        .merge_exception_checkpoints(exceptional_entries)
+                    {
                         if normal_exit.is_always_unreachable() {
                             self.exception_context_stack_manager
                                 .record_deferred_terminal_context_manager_exit();
@@ -4800,24 +4856,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                         });
                         let predicate_id = self.add_predicate(predicate);
 
-                        self.flow_restore(exceptional_entry);
-                        for exceptional_entry in exceptional_entries {
-                            self.flow_merge(exceptional_entry);
-                        }
-
                         self.record_ambiguous_reachability();
-                        let reachability_constraint = self
-                            .current_reachability_constraints_mut()
-                            .add_atom(predicate_id);
-                        let narrowing_constraint = self
-                            .current_use_def_map_mut()
-                            .narrowing_constraints
-                            .add_atom(predicate_id);
                         self.current_use_def_map_mut()
-                            .record_non_terminal_call_constraints(
-                                reachability_constraint,
-                                narrowing_constraint,
-                            );
+                            .record_call_gate(predicate_id);
 
                         self.flow_merge(normal_exit);
                     }
@@ -5017,22 +5058,19 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     }
                 }
 
-                let mut no_case_matched = self.flow_snapshot();
-
                 let has_catchall = cases
                     .last()
                     .is_some_and(|case| case.guard.is_none() && case.pattern.is_wildcard());
 
                 let mut post_case_snapshots = vec![];
-                let mut previous_pattern: Option<PatternPredicate<'_>> = None;
+                let mut predicates = MatchPredicateBuilder::new(subject_expr);
 
                 for (i, case) in cases.iter().enumerate() {
-                    let match_pattern_predicate = self.create_pattern_predicate(
-                        subject_expr,
-                        &case.pattern,
-                        case.guard.as_deref(),
-                        previous_pattern,
-                    );
+                    let is_catchall = has_catchall && i == cases.len() - 1;
+                    // Keep pattern bindings on the successful path. A final catch-all
+                    // serves as the base for the merge and has no unmatched path.
+                    let no_case_matched = (!is_catchall).then(|| self.flow_snapshot());
+                    let match_pattern_predicate = predicates.push(self, case);
                     self.current_match_case = Some(CurrentMatchCase::new(
                         &case.pattern,
                         match_pattern_predicate,
@@ -5046,11 +5084,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     {
                         self.extend_match_subject_bindings(&case.pattern, *symbol, bindings);
                     }
-                    // unlike in [Stmt::If], we don't reset [no_case_matched]
-                    // here because the effects of visiting a pattern is binding
-                    // symbols, and this doesn't occur unless the pattern
-                    // actually matches
-                    let is_catchall = has_catchall && i == cases.len() - 1;
                     let (match_predicate, match_narrowing_id) = self
                         .add_pattern_narrowing_constraint(
                             match_pattern_predicate,
@@ -5058,7 +5091,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                             &sequence_subject_targets,
                             is_catchall,
                         );
-                    previous_pattern = Some(match_pattern_predicate);
                     let reachability_constraint =
                         self.record_reachability_constraint_id(match_narrowing_id);
 
@@ -5095,13 +5127,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
                     self.visit_body(&case.body);
 
-                    post_case_snapshots.push(self.flow_snapshot());
-
-                    if i != cases.len() - 1 || !has_catchall {
-                        // We need to restore the state after each case, but not after the last
-                        // one. The last one will just become the state that we merge the other
-                        // snapshots into.
-                        self.flow_restore(no_case_matched.clone());
+                    self.finish_branch(&mut post_case_snapshots, no_case_matched);
+                    if !is_catchall {
                         self.record_negated_narrowing_constraint(
                             match_predicate,
                             match_narrowing_id,
@@ -5116,8 +5143,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                         debug_assert!(match_success_guard_failure.is_none());
                         debug_assert!(case.guard.is_none());
                     }
+                }
 
-                    no_case_matched = self.flow_snapshot();
+                if let Some(last_pattern) = predicates.last() {
+                    self.match_patterns_by_subject
+                        .insert(ExpressionNodeKey::from(subject), last_pattern);
                 }
 
                 for post_clause_state in post_case_snapshots {
@@ -5161,21 +5191,16 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 let try_block_snapshots = self.exception_context_stack_manager.end_try_suite();
 
                 if !handlers.is_empty() {
-                    // Resume the first checkpoint, keeping the normal exit from the try suite
-                    // for the else suite. If nothing could raise, start the handlers on an
-                    // unreachable copy of that exit instead.
-                    let mut try_block_snapshots = try_block_snapshots.into_iter();
-                    let post_try_block_state = if let Some(first) = try_block_snapshots.next() {
-                        let normal_exit = self.flow_restore(first);
-                        for snapshot in try_block_snapshots {
-                            self.flow_merge(snapshot);
-                        }
-                        normal_exit
-                    } else {
-                        let normal_exit = self.flow_restore(self.flow_snapshot());
-                        self.mark_unreachable();
-                        normal_exit
-                    };
+                    // Keep the normal exit for the `else` suite. If nothing could raise,
+                    // start the handlers on an unreachable copy of that exit.
+                    let post_try_block_state = self
+                        .current_use_def_map_mut()
+                        .merge_exception_checkpoints(try_block_snapshots)
+                        .unwrap_or_else(|| {
+                            let normal_exit = self.flow_restore(self.flow_snapshot());
+                            self.mark_unreachable();
+                            normal_exit
+                        });
 
                     let pre_except_state = (handlers.len() > 1).then(|| self.flow_snapshot());
 
@@ -5280,35 +5305,18 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     if has_deferred_terminal_context_manager_exit
                         && let Some(snapshot) = terminal_snapshots.next()
                     {
-                        let continuation = self.current_use_def_map().reachability;
-                        self.current_reachability_constraints_mut()
-                            .mark_used(continuation);
-                        let predicate_id =
-                            self.add_predicate(PredicateOrLiteral::Predicate(Predicate {
-                                node: PredicateNode::FinallyNormalPathImpossible {
-                                    scope: self.current_scope_id(),
-                                    continuation,
-                                },
-                                is_positive: true,
-                            }));
+                        let scope = self.current_scope_id();
+                        let predicate_id = self
+                            .current_use_def_map_mut()
+                            .add_finally_terminal_predicate(scope);
 
                         let normal_pre_finally_state = self.flow_restore(snapshot);
                         for snapshot in terminal_snapshots {
                             self.flow_merge(snapshot);
                         }
 
-                        let reachability_constraint = self
-                            .current_reachability_constraints_mut()
-                            .add_atom(predicate_id);
-                        let narrowing_constraint = self
-                            .current_use_def_map_mut()
-                            .narrowing_constraints
-                            .add_atom(predicate_id);
                         self.current_use_def_map_mut()
-                            .record_non_terminal_call_constraints(
-                                reachability_constraint,
-                                narrowing_constraint,
-                            );
+                            .record_call_gate(predicate_id);
 
                         if finalbody.is_empty() {
                             let terminal_snapshot = self.flow_restore(normal_pre_finally_state);
@@ -5336,35 +5344,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                         && self.current_use_def_map().reachability
                             != ScopedReachabilityConstraintId::ALWAYS_FALSE
                     {
-                        let post_finally_state = self.flow_snapshot();
-                        let terminal_reachability = self
-                            .current_reachability_constraints_mut()
-                            .add_atom(predicate_id);
-                        let terminal_narrowing = self
+                        let terminal_snapshot = self
                             .current_use_def_map_mut()
-                            .narrowing_constraints
-                            .add_atom(predicate_id);
-                        self.current_use_def_map_mut()
-                            .record_non_terminal_call_constraints(
-                                terminal_reachability,
-                                terminal_narrowing,
-                            );
-                        let terminal_snapshot = self.flow_restore(post_finally_state);
+                            .split_finally_paths(predicate_id);
                         self.exception_context_stack_manager
                             .propagate_deferred_terminal_context_manager_exit(terminal_snapshot);
-
-                        let normal_reachability = self
-                            .current_reachability_constraints_mut()
-                            .add_not_constraint(terminal_reachability);
-                        let normal_narrowing = self
-                            .current_use_def_map_mut()
-                            .narrowing_constraints
-                            .add_negated_atom(predicate_id);
-                        self.current_use_def_map_mut()
-                            .record_non_terminal_call_constraints(
-                                normal_reachability,
-                                normal_narrowing,
-                            );
                     }
                 }
                 self.in_try_statement = was_in_try_statement;
@@ -5603,19 +5587,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
                         let predicate_id =
                             self.add_predicate(PredicateOrLiteral::Predicate(predicate));
-                        let narrowing_constraint = self
-                            .current_use_def_map_mut()
-                            .narrowing_constraints
-                            .add_atom(predicate_id);
-
-                        let reachability_constraint = self
-                            .current_reachability_constraints_mut()
-                            .add_atom(predicate_id);
                         self.current_use_def_map_mut()
-                            .record_non_terminal_call_constraints(
-                                reachability_constraint,
-                                narrowing_constraint,
-                            );
+                            .record_call_gate(predicate_id);
                     }
                 }
             }
@@ -5624,6 +5597,55 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             }
         }
     }
+}
+
+/// Iterate in the order in which the function scope assigns symbol IDs.
+fn parameter_nodes(
+    parameters: &ast::Parameters,
+) -> impl Iterator<Item = ParameterDefinitionNodeRef<'_>> {
+    parameters
+        .iter_non_variadic_params()
+        .map(ParameterDefinitionNodeRef::Parameter)
+        .chain(
+            parameters
+                .vararg
+                .as_deref()
+                .map(ParameterDefinitionNodeRef::VariadicPositionalParameter),
+        )
+        .chain(
+            parameters
+                .kwarg
+                .as_deref()
+                .map(ParameterDefinitionNodeRef::VariadicKeywordParameter),
+        )
+}
+
+/// Create a stub function's parameter definitions on first use. Signature inference and
+/// the use-def map must share the same definitions regardless of which query runs first.
+#[salsa::tracked(returns(deref), heap_size=ruff_memory_usage::heap_size)]
+pub(super) fn stub_parameters<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+) -> Box<[StubParameter<'db>]> {
+    let module = parsed_module(db, scope.python_file(db)).load(db);
+    let function = scope.node(db).expect_function().node(&module);
+    let table =
+        crate::semantic_index(db, scope.program_file(db)).place_table(scope.file_scope_id(db));
+    parameter_nodes(&function.parameters)
+        .map(|node| {
+            let parameter = node.parameter();
+            let symbol = table
+                .symbol_id(parameter.name.id())
+                .expect("stub parameter has an indexed symbol");
+            let kind = DefinitionNodeRef::from(node).into_owned(&module);
+            let is_reexported = kind.is_reexported();
+            StubParameter {
+                symbol,
+                definition: Definition::new(db, scope, symbol.into(), kind, is_reexported),
+                annotated: parameter.annotation.is_some(),
+            }
+        })
+        .collect()
 }
 
 impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
@@ -5767,33 +5789,11 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
             return;
         }
 
-        if let ast::Pattern::MatchStar(ast::PatternMatchStar {
-            name: Some(name),
-            range: _,
-            node_index: _,
-        }) = pattern
-        {
-            let symbol = self.add_symbol(name.id().clone());
-            let state = self.current_match_case.as_ref().unwrap();
-            self.add_definition(
-                symbol.into(),
-                MatchPatternDefinitionNodeRef {
-                    pattern: state.pattern,
-                    identifier: name,
-                    predicate: state.predicate,
-                },
-            );
-        }
-
         walk_pattern(self, pattern);
 
-        if let ast::Pattern::MatchAs(ast::PatternMatchAs {
-            name: Some(name), ..
-        })
-        | ast::Pattern::MatchMapping(ast::PatternMatchMapping {
-            rest: Some(name), ..
-        }) = pattern
-        {
+        // FIXME: Bind every `**rest` capture in a recovered mapping pattern.
+        // For `case {**first, **last}`, `capture_name()` returns only `last`.
+        if let Some(name) = pattern.capture_name() {
             let symbol = self.add_symbol(name.id().clone());
             let state = self.current_match_case.as_ref().unwrap();
             self.add_definition(
@@ -5978,7 +5978,7 @@ impl SemanticSyntaxContext for SemanticIndexBuilder<'_, '_> {
             return;
         }
 
-        if self.db.should_check_file(self.file.file(self.db)) {
+        if self.semantic_checker.is_some() {
             self.semantic_syntax_errors.borrow_mut().push(error);
         }
     }
@@ -6096,6 +6096,107 @@ impl<'ast> CurrentStatement<'ast, '_> {
                 .is_some_and(|attr| std::ptr::eq(attr.value.as_ref(), expr)),
             _ => false,
         }
+    }
+}
+
+/// Groups the cases of a `match` so ty can narrow the subject without
+/// recursing through every case at once.
+///
+/// ```python
+/// match x:
+///     case 1: ...
+///     case 2: ...
+///     case 3: ...
+///     case 4: ...
+///     case 5: ...
+///     case 6: ...
+///     case rest: ...
+/// ```
+///
+/// If `x` is one of the integers 1 through 7, only 7 can reach `rest`.
+/// To infer that, ty needs the type left after `case 6`. Its checkpoint
+/// is `case 3`, so we cache the type left after `case 3` first. Then
+/// `case 4` can reuse it. We still apply all six patterns in order.
+///
+/// Each case starts a group of one unless the last two groups have the same
+/// size. Then it joins them. Here, `case 6` joins `[4]` and `[5]` to form
+/// `[4, 5, 6]`. The checkpoint is the last case of the preceding group,
+/// if there is one.
+struct MatchPredicateBuilder<'db> {
+    subject: Expression<'db>,
+    /// Each group forms a balanced tree. We store only its size and last case.
+    /// Sizes (1, 3, 7, 15, ...) decrease from left to right, except that
+    /// the last two can be equal.
+    trees: SmallVec<[(usize, PatternPredicate<'db>); 4]>,
+    /// Number of cases starting with the most recent capture, or all cases so far.
+    binding_span: usize,
+}
+
+impl<'db> MatchPredicateBuilder<'db> {
+    fn new(subject: Expression<'db>) -> Self {
+        Self {
+            subject,
+            trees: SmallVec::new(),
+            binding_span: 0,
+        }
+    }
+
+    fn last(&self) -> Option<PatternPredicate<'db>> {
+        self.trees.last().map(|(_, last)| *last)
+    }
+
+    /// Adds a case. Binding inference must visit the case before each capture.
+    ///
+    /// ```python
+    /// prev = 0
+    /// for x in values:
+    ///     match x:
+    ///         case 1 if prev is not None: ...
+    ///         case 2: ...
+    ///         case 3: ...
+    ///         case 4: ...
+    ///         case 5 as prev: ...
+    ///         case 6: ...
+    ///         case rest: ...
+    /// ```
+    ///
+    /// To infer `prev`, ty needs the type left after `case 4`. That depends
+    /// on the first guard, which can read `prev` from an earlier iteration.
+    ///
+    /// If binding inference jumped from `case 6` to `case 3`, ty could reach
+    /// the guard before asking for the type left after `case 4`. This can
+    /// change where Salsa detects the cycle and cause ty to miss that
+    /// `prev` is never `None`.
+    fn push(
+        &mut self,
+        builder: &mut SemanticIndexBuilder<'db, '_>,
+        case: &ast::MatchCase,
+    ) -> PatternPredicate<'db> {
+        let previous = self.last();
+        if SemanticIndexBuilder::pattern_has_bindings(&case.pattern) {
+            self.binding_span = 0;
+        }
+        self.binding_span += 1;
+
+        let (size, checkpoint) = match self.trees.as_slice() {
+            [prefix @ .., (left, _), (right, _)] if left == right => {
+                let size = left + right + 1;
+                let checkpoint = prefix.last().map(|(_, last)| *last);
+                self.trees.truncate(self.trees.len() - 2);
+                (size, checkpoint)
+            }
+            _ => (1, None),
+        };
+        let predicate = builder.create_pattern_predicate(
+            self.subject,
+            &case.pattern,
+            case.guard.as_deref(),
+            previous,
+            checkpoint.filter(|_| size <= self.binding_span),
+            checkpoint,
+        );
+        self.trees.push((size, predicate));
+        predicate
     }
 }
 
