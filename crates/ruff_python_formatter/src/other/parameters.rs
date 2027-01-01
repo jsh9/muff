@@ -1,13 +1,9 @@
 use std::assert_matches;
 
-<<<<<<< HEAD
 use ruff_formatter::{
     Argument, Arguments, FormatElement, FormatRuleWithOptions, format_args, write,
 };
-=======
-use ruff_formatter::{FormatRuleWithOptions, format_args, write};
 use ruff_python_ast::token::{Token, TokenKind};
->>>>>>> 9c57bfb5156c57d704518ceee4fbbc39545a5ace
 use ruff_python_ast::{AnyNodeRef, Parameters};
 use ruff_python_trivia::{CommentLinePosition, SimpleToken, SimpleTokenKind, SimpleTokenizer};
 use ruff_text_size::{Ranged, TextRange, TextSize};
